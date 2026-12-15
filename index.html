@@ -379,6 +379,9 @@ const modelStore = {
   stallMs: 45000,           // no data for this long = dead connection
   retryMs: 1000,
   served: new Set(),        // file labels answered from the store in this session
+  session: new Set(),       // URLs asked for in this session (never evicted)
+  loading: null,            // URLs asked for by the model load in progress
+  noSpace: false,           // the browser refused to store a model in this session
   usable() { return typeof caches !== 'undefined' && typeof fetch === 'function' && typeof Response !== 'undefined'; },
   label(url) { const m = /\/resolve\/[^/]+\/(.+)$/.exec(url.split('?')[0]); return m ? m[1] : url.split('/').pop(); },
   key(url, what) { return url + (url.indexOf('?') === -1 ? '?' : '&') + 'vs-' + what; },
@@ -402,13 +405,72 @@ const modelStore = {
   },
   // Cache-API face used by the library. A miss on a remote file is
   // answered by downloading it here, resumably.
+  // Storage is full: make room by deleting model files nobody is using —
+  // other models and other precisions of this one, oldest first. Returns
+  // the bytes freed, or -1 when there was nothing to delete. The (small)
+  // speaker models are left alone because the speaker engine, a separate
+  // worker, may be using them.
+  async evict(c, forUrl) {
+    const SPEAKER = /pyannote|wespeaker/i, fresh = Date.now() - 10 * 60000;
+    const old = [];
+    for (const q of await c.keys()) {
+      if (!/[?&]vs-meta$/.test(q.url)) continue;
+      const url = q.url.replace(/[?&]vs-meta$/, '');
+      if (url === forUrl || this.session.has(url) || SPEAKER.test(url)) continue;
+      const m = await this.meta(c, url);
+      if (m && (m.t || 0) < fresh) old.push({ url: url, m: m });
+    }
+    old.sort((a, b) => (a.m.t || 0) - (b.m.t || 0));
+    if (old.length) { await this.drop(c, old[0].url, old[0].m); return old[0].m.have || 0; }
+    try {                                                   // copies saved by earlier versions of the app
+      const legacy = await caches.open('transformers-cache');
+      for (const q of await legacy.keys()) {
+        if (q.url === forUrl || this.session.has(q.url) || SPEAKER.test(q.url)) continue;
+        let size = 0;
+        try { const r = await legacy.match(q); size = +(r.headers.get('content-length') || 0) || (await r.blob()).size; } catch (e) {}
+        if (await legacy.delete(q)) return size;
+      }
+    } catch (e) {}
+    return -1;
+  },
+  // Is there room for `need` more bytes? Unused models are cleared to make it.
+  // (Checked before a download, so a model that can never fit is not half-
+  // written first. Browsers that do not report their allowance get the benefit of the doubt.)
+  async room(c, url, need) {
+    let est = null;
+    try { const nav = self.navigator || (typeof navigator !== 'undefined' ? navigator : null); est = nav && nav.storage && nav.storage.estimate ? await nav.storage.estimate() : null; } catch (e) {}
+    if (!est || !est.quota) return true;
+    let free = est.quota - (est.usage || 0);
+    const want = need + (16 << 20);
+    while (free < want) {
+      const got = await this.evict(c, url);
+      if (got < 0) return false;
+      free += got;
+    }
+    return true;
+  },
+  // Weight files of precisions that turned out not to work on this GPU are dead weight: remove them.
+  async prune(urls, keep) {
+    try {
+      const c = await caches.open(this.NAME);
+      let legacy = null; try { legacy = await caches.open('transformers-cache'); } catch (e) {}
+      for (const url of urls) {
+        if (keep && keep.has(url)) continue;
+        const m = await this.meta(c, url);
+        if (m) await this.drop(c, url, m);
+        if (legacy) await legacy.delete(url).catch(() => {});
+      }
+    } catch (e) {}
+  },
   async match(url) {
     if (typeof url !== 'string' || !/^https?:\/\//.test(url)) return undefined;
+    this.session.add(url);
+    if (this.loading) this.loading.add(url);
     const c = await caches.open(this.NAME);
     let m = await this.meta(c, url);
     if (m && m.complete) {
       const r = await this.assemble(c, url, m);
-      if (r) { this.served.add(this.label(url)); return r; }
+      if (r) { this.served.add(this.label(url)); this.saveMeta(c, url, m).catch(() => {}); return r; }     // (the write records "last used")
       await this.drop(c, url, m); m = null;
     }
     // saved whole by an earlier version of the app
@@ -418,7 +480,15 @@ const modelStore = {
     try {
       m = locks && locks.request ? await locks.request('vs-model:' + url, async () => { m = await this.meta(c, url); return m && m.complete ? m : run(); }) : await run();
     } catch (err) {
-      if (err && err.storeFailed) { self.postMessage({ type: 'download', tag: 'store', file: this.label(url), loaded: 0, total: 0, warn: 'storage' }); return undefined; }
+      if (err && err.storeFailed) {
+        // No room even after clearing unused models. A half-stored file helps nobody and
+        // would crowd out transcripts, so it goes; the library then loads the model
+        // straight from the network into memory (this session only).
+        this.noSpace = true;
+        await this.drop(c, url, await this.meta(c, url)).catch(() => {});
+        self.postMessage({ type: 'download', tag: 'store', file: this.label(url), loaded: 0, total: 0, warn: 'storage' });
+        return undefined;
+      }
       throw err;
     }
     if (!m) return undefined;                               // not on the server: the library reports it
@@ -428,6 +498,7 @@ const modelStore = {
   },
   // The library hands over a file it fetched itself (only when match() gave up).
   async put(url, response) {
+    if (this.noSpace) return;                               // already known not to fit
     try {
       const c = await caches.open(this.NAME), blob = await response.blob();
       await this.drop(c, url, await this.meta(c, url));
@@ -440,7 +511,15 @@ const modelStore = {
     let st = m && !m.complete && m.have > 0 && m.size > 0 ? { size: m.size || 0, have: m.have, parts: m.parts, etag: m.etag || '' } : { size: 0, have: 0, parts: 0, etag: '' };
     if (m && !st.have) await this.drop(c, url, m);
     let fails = 0, lastTell = 0;
-    const store = async (fn) => { try { return await fn(); } catch (e) { const err = new Error('Could not save the model to this browser\'s storage: ' + ((e && e.message) || e)); err.storeFailed = true; throw err; } };
+    const store = async (fn) => {
+      for (;;) {
+        try { return await fn(); }
+        catch (e) {
+          if ((await this.evict(c, url)) >= 0) continue;    // made room: try the write again
+          const err = new Error('Could not save the model to this browser\'s storage: ' + ((e && e.message) || e)); err.storeFailed = true; throw err;
+        }
+      }
+    };
     for (;;) {
       const ac = new AbortController();
       let timer = null, buf = [], bufLen = 0, gained = false;
@@ -477,6 +556,11 @@ const modelStore = {
           st.etag = etag;
           st.size = len > 0 && !res.headers.get('content-encoding') ? len : 0;
         }
+        if (st.size && !(await this.room(c, url, st.size - st.have))) {
+          clearTimeout(timer); try { ac.abort(); } catch (e) {}
+          const err = new Error('The model does not fit in this browser\'s storage for the site.'); err.storeFailed = true; throw err;
+        }
+        arm();
         const reader = res.body.getReader();
         for (;;) {
           const { done, value } = await reader.read();
@@ -576,6 +660,7 @@ async function loadWhisper(msg) {
       const list = whisperDtypes(msg.model, dev);
       for (let i = dev === 'webgpu' ? Math.min(skip, list.length) : 0; i < list.length; i++) {
         try {
+          modelStore.loading = new Set();
           const p = await m.pipeline('automatic-speech-recognition', msg.model, { device: dev, dtype: list[i], progress_callback: onProg });
           dtypeIdx = i; dtypeMore = dev === 'webgpu' && i + 1 < list.length;
           return p;
@@ -595,6 +680,18 @@ async function loadWhisper(msg) {
       } else { throw friendlyLoadError(err, msg.model); }
     }
     loadedKey = msg.model + '|' + device + '|' + activeHost + '|' + skip;
+    if (skip > 0 && modelStore.usable()) {
+      // Precisions before `skip` returned garbage on this GPU and will not be
+      // used again: delete their weight files unless the loaded set shares them.
+      const SUF = { fp32: '', fp16: '_fp16', q8: '_quantized', q4: '_q4', int8: '_int8', uint8: '_uint8', q4f16: '_q4f16', bnb4: '_bnb4' };
+      const files = (d) => typeof d === 'string' ? [] : ['onnx/encoder_model' + (SUF[d.encoder_model] || '') + '.onnx', 'onnx/decoder_model_merged' + (SUF[d.decoder_model_merged] || '') + '.onnx'];
+      const list = whisperDtypes(msg.model, 'webgpu'), bad = new Set();
+      for (let i = 0; i < Math.min(skip, list.length); i++) for (const f of files(list[i])) bad.add(f);
+      const base = (m.env.remoteHost || '') + (m.env.remotePathTemplate || '').replace('{model}', msg.model).replace('{revision}', 'main');
+      const urls = [];
+      for (const f of bad) { urls.push(base + f); urls.push(base + f + '_data'); }
+      modelStore.prune(urls, modelStore.loading);           // (files the loaded set uses are kept)
+    }
   }
   return device;
 }
@@ -1202,6 +1299,7 @@ const state = {
   follow: true,
   gpu: null,                 // 'webgpu' | 'wasm' | null (unknown yet): what jobs run on
   gpuAvailable: false,       // the browser offers a WebGPU adapter at all
+  memAudio: null,            // { id, blob }: a recording that could not be stored (storage full), kept for this page only
   wakeLock: null,
 };
 
@@ -1328,7 +1426,9 @@ class Engine {
     if (!msg) return;
     if (msg.type === 'download') {
       if (msg.warn === 'storage') {
-        if (!Engine.storageWarned) { Engine.storageWarned = true; toast('⚠️', 'This browser could not save the AI model (its storage is full or blocked, e.g. a private window), so the model will be downloaded again next time. Free some disk space or use a normal window.'); }
+        this.noSpace = true;
+        if (this.onNoSpace) { try { this.onNoSpace(); } catch (e) {} }
+        if (!Engine.storageWarned) { Engine.storageWarned = true; toast('⚠️', 'The AI model does not fit in this browser\'s storage for the site, even after clearing unused models, so it is loaded straight from the network and will have to be downloaded again next time. Settings shows what is using the space; a private window or a nearly full disk leaves very little.'); }
         return;
       }
       if (this.onDownload) this.onDownload(msg);
@@ -1886,6 +1986,44 @@ async function saveTranscript(t) {
   await dbPut('transcripts', t);
 }
 function getT(id) { return state.transcripts.find(t => t.id === id); }
+
+/* Storage. The browser gives the site one allowance for everything:
+   transcripts, recordings and the saved AI models. Models are only a
+   cache (they can be downloaded again), so when a transcript or a
+   recording does not fit, models that are not in use make way. */
+const MODEL_CACHES = ['voicescript-models-v1', 'transformers-cache'];
+async function storageEstimate() {
+  try { const e = await navigator.storage.estimate(); return { usage: e.usage || 0, quota: e.quota || 0, free: Math.max(0, (e.quota || 0) - (e.usage || 0)) }; }
+  catch (e) { return null; }
+}
+function isQuotaError(err) { return !!err && (err.name === 'QuotaExceededError' || /quota|storage.*full|not enough space|disk/i.test(err.message || '')); }
+// Deletes saved model files, except those of `keepModelId` and the speaker models. Returns true if anything went.
+async function freeModelSpace(keepModelId) {
+  if (!self.caches) return false;
+  let n = 0;
+  const keep = (url) => !!keepModelId && (url.indexOf('/' + keepModelId + '/') !== -1 || /pyannote|wespeaker/i.test(url));
+  for (const name of MODEL_CACHES) {
+    try { const c = await caches.open(name); for (const q of await c.keys()) if (!keep(q.url) && await c.delete(q)) n++; } catch (e) {}
+  }
+  return n > 0;
+}
+// Runs a save; if storage is full, frees models that are not in use (and, when `allModels`, then every model) and tries again.
+async function saveWithRoom(fn, keepModelId, allModels) {
+  try { await fn(); return true; }
+  catch (err) {
+    if (!isQuotaError(err)) { console.warn('Could not save to local storage.', err); return false; }
+    if (await freeModelSpace(keepModelId)) { try { await fn(); return true; } catch (e2) {} }
+    if (allModels && await freeModelSpace(null)) { try { await fn(); return true; } catch (e3) {} }
+    return false;
+  }
+}
+// A transcript marked as running with no job behind it (the page was closed, or a save failed) must not look alive.
+function healStatus(t) {
+  if (!t || t.status !== 'processing' || (state.job && state.job.tid === t.id)) return t;
+  t.status = 'error';
+  t.error = canResume(t) ? 'Transcription stopped at ' + fmtClock(t.processedSec) + '. Resume below to continue from there.' : 'Transcription did not finish. Retry below.';
+  return t;
+}
 function sortLib() { state.transcripts.sort((a, b) => b.createdAt - a.createdAt); }
 
 // Give each Whisper cue the speaker who talked most during it.
@@ -1996,15 +2134,32 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
   job.ticker = setInterval(updateProcUI, 1000);   // the elapsed clock keeps ticking even during a long step
   acquireWakeLock();
 
-  try {
-    await saveTranscript(t);
-    if (!existingId) await dbPut('audio', { id: t.id, blob, type: blob.type || 'application/octet-stream' });
-  } catch (err) {
-    clearInterval(job.ticker);
-    state.job = null;
-    releaseWakeLock();
-    toast('❌', 'Could not save to local storage: ' + err.message);
-    return;
+  // Saving must never stop a job. If storage is full, saved models that are
+  // not in use make way; if that is not enough the job runs from memory and
+  // says so, rather than refusing to start (or, worse, looking busy with
+  // nothing running).
+  const FULL = 'The browser\'s storage for this site is full';
+  const save = async () => {
+    try { await saveTranscript(t); if (job.unsaved === 'transcript') { job.unsaved = ''; job.warn = ''; } return true; }
+    catch (err) {
+      if (!job.unsaved) {
+        job.unsaved = 'transcript';
+        job.warn = FULL + ', so this transcript is only kept while this page stays open. Export it when it is done, and free space in Settings.';
+        toast('⚠️', job.warn);
+      }
+      return false;
+    }
+  };
+  if (!(await saveWithRoom(() => saveTranscript(t), opts.modelId, true))) await save();
+  if (!existingId) {
+    const rec0 = { id: t.id, blob, type: blob.type || 'application/octet-stream' };
+    if (!(await saveWithRoom(() => dbPut('audio', rec0), opts.modelId, false))) {
+      state.memAudio = { id: t.id, blob };      // playback and "switch model" still work until the page is closed
+      if (!job.unsaved) {
+        job.warn = FULL + ', so the recording itself could not be stored: the transcript is saved, but this job cannot be resumed after the page is closed. Free space in Settings.';
+        toast('⚠️', job.warn);
+      }
+    }
   }
 
   renderSidebar();
@@ -2030,11 +2185,23 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
     assertLive();
     t.durationSec = src.durationSec;
     if (job.resumeFrom > t.durationSec) job.resumeFrom = 0;
-    await saveTranscript(t);
+    await save();
     if (isCurrentView(t.id)) render();
 
     // 2. Load the models
     setPhase('Loading AI model…', null);
+    engine.onNoSpace = () => {
+      if (state.job !== job) return;
+      const next = FASTER[t.quality], nm = (q) => MODELS[q].label.split(' — ')[0];
+      job.tipChecked = true;
+      job.tip = {
+        text: 'The “' + (MODELS[t.quality] ? nm(t.quality) : 'selected') + '” model does not fit in the storage this browser allows the site, so it cannot be kept: it is being loaded straight from the network and would be downloaded again on every start.' +
+          (next ? ' “' + nm(next) + '” is much smaller and would be saved once.' : '') + ' Settings shows what is using the space.',
+        label: next ? '💾 Switch to “' + nm(next) + '” and continue' : '',
+        sw: next ? { quality: next } : null,
+      };
+      updateProcUI();
+    };
     engine.onRecoverDownload = dlProgress('AI model');
     const device = await engine.ensureLoaded(opts.modelId, dlProgress('AI model'));
     assertLive();
@@ -2135,7 +2302,7 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
               t.processedSec = Math.min(end, p.done);
               job.phase = phaseAt(job.at); job.pct = pctAt(job.at);
               // checkpoint, so a stopped or interrupted job resumes from this piece
-              if (Date.now() - lastSave > 5000) { lastSave = Date.now(); saveTranscript(t).catch(() => {}); }
+              if (Date.now() - lastSave > 5000) { lastSave = Date.now(); save(); }
             }
             measure();
             maybeSpeedTip(job, t);
@@ -2157,7 +2324,7 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
       job.at = end;
       pos = end;
       lastSave = Date.now();
-      await saveTranscript(t);
+      await save();
       maybeSpeedTip(job, t);
       setPhase(phaseAt(end), pctAt(end));
     }
@@ -2183,13 +2350,16 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
     // 5. Done
     t.status = 'ready';
     t.error = null;
-    await saveTranscript(t);
+    const kept = await save();
     clearInterval(job.ticker);
     state.job = null;
     releaseWakeLock();
+    updateStorageInfo();
+
     renderSidebar();
     if (isCurrentView(t.id)) render();
-    toast(t.segments.length ? '✅' : '⚠️',
+    if (!kept) toast('⚠️', '"' + t.title + '" is finished but could not be saved — storage is full. Export it now; it will be gone when this page is closed.');
+    else toast(t.segments.length ? '✅' : '⚠️',
       t.segments.length ? '"' + t.title + '" transcribed — ' + wordCount(transcriptFullText(t, false, false)) + ' words' + (t.speakerCount ? ', ' + t.speakerCount + ' speaker' + (t.speakerCount === 1 ? '' : 's') : '') + '.'
                         : 'No speech was detected in "' + t.title + '".');
   } catch (err) {
@@ -2217,6 +2387,7 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
     await saveTranscript(t).catch(() => {});
     state.job = null;
     releaseWakeLock();
+    updateStorageInfo();
     if (job.switchTo) {
       // the user chose a faster set-up mid-job: carry on from the last saved piece
       const sw = job.switchTo;
@@ -2271,7 +2442,8 @@ function cancelJob() {
 }
 
 async function retryTranscription(id, resume) {
-  const rec2 = await dbGet('audio', id);
+  let rec2 = await dbGet('audio', id).catch(() => null);
+  if ((!rec2 || !rec2.blob) && state.memAudio && state.memAudio.id === id) rec2 = state.memAudio;
   const t = getT(id);
   if (!rec2 || !rec2.blob) { toast('⚠️', 'The original audio for this transcript is no longer stored, so it cannot be re-transcribed.'); return; }
   startTranscription(rec2.blob, t ? t.title : 'Recording', t && t.sourceName, id, !!resume);
@@ -2851,6 +3023,7 @@ function renderSidebar() {
     return;
   }
   list.innerHTML = items.map(t => {
+    healStatus(t);
     const active = isCurrentView(t.id) ? ' active' : '';
     const sub = t.status === 'processing' ? procSubLabel(t)
               : t.status === 'error' ? (canResume(t) ? 'Paused at ' + fmtClock(t.processedSec) + ' — open to resume' : 'Failed — open to retry')
@@ -2961,7 +3134,7 @@ function renderRecCard() {
 }
 
 function renderTranscript(id) {
-  const t = getT(id);
+  const t = healStatus(getT(id));
   if (!t) {
     $('#main').innerHTML = '<div class="view"><div class="empty-view"><div class="big">🗂️</div>Transcript not found.<br><br><button class="btn" onclick="App.go(\'\')">← Back to home</button></div></div>';
     return;
@@ -3142,7 +3315,8 @@ async function attachPlayer(t) {
   if (!bar || !player) return;
   try {
     if (state.player.forId !== t.id) {
-      const a = await dbGet('audio', t.id);
+      let a = await dbGet('audio', t.id).catch(() => null);
+      if ((!a || !a.blob) && state.memAudio && state.memAudio.id === t.id) a = state.memAudio;
       if (state.player.url) URL.revokeObjectURL(state.player.url);
       state.player.url = a && a.blob ? URL.createObjectURL(a.blob) : null;
       state.player.forId = t.id;
@@ -3334,11 +3508,13 @@ async function openSettings() {
   const smText = sm.bytes
     ? fmtBytes(sm.bytes) + ' of AI model files are saved on this device' + (sm.partial ? ' (' + sm.partial + ' partly downloaded — ' + (sm.partial === 1 ? 'it continues' : 'they continue') + ' where the download stopped)' : '') + '. They are never downloaded again unless you delete them.'
     : 'No AI model is saved on this device yet. Models are saved while they download, so an interrupted download continues where it stopped.';
-  let usage = '';
-  try {
-    const est = await navigator.storage.estimate();
-    usage = fmtBytes(est.usage || 0) + ' used';
-  } catch (e) {}
+  const est = await storageEstimate();
+  const usage = est ? fmtBytes(est.usage) + ' used' : '';
+  const tight = !!est && est.quota > 0 && est.free < Math.max(300 * 1048576, est.quota * 0.05);
+  const storLine = est && est.quota
+    ? fmtBytes(est.usage) + ' used of the ' + fmtBytes(est.quota) + ' this browser allows the site — ' + fmtBytes(est.free) + ' free.' +
+      (tight ? ' That is very little: a model may not fit, and would then be downloaded on every start. Delete saved models or old transcripts, free up disk space, and avoid private windows (they get a small allowance).' : '')
+    : 'This browser does not report how much storage is available.';
   openModal(
   '<div class="modal">' +
     '<div class="modal-h"><h3>⚙️ Settings</h3><button class="x-btn" onclick="App.closeModal()">✕</button></div>' +
@@ -3368,12 +3544,12 @@ async function openSettings() {
           '<button class="btn btn-sm" id="preload-btn" onclick="App.preloadModels()">⬇ Download models now</button>' +
           '<button class="btn btn-sm" onclick="App.exportAll()">🗜 Export all transcripts (.zip)</button>' +
           '<span class="hint" style="margin:0;" id="preload-status">Pre-download the selected models so transcription works offline later.</span></div>' +
-        '<div class="row field" style="margin-top:12px;"><div class="hint" id="saved-models">' + escapeHtml(smText) + '</div>' +
-          '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;">' +
-          (sm.bytes ? '<button class="btn btn-sm" onclick="App.deleteModels()">🗑 Delete saved models</button>' : '') +
-          (Object.keys(s.gpuSkip || {}).length ? '<button class="btn btn-sm" onclick="App.resetGpu()">↺ Reset GPU choices</button>' : '') +
-          '</div></div>' +
+        (Object.keys(s.gpuSkip || {}).length ? '<div class="row"><button class="btn btn-sm" onclick="App.resetGpu()">↺ Reset GPU choices</button></div>' : '') +
       '</details>' +
+      '<div class="row field"><label>Storage on this device</label>' +
+        '<div class="hint" id="storage-line"' + (tight ? ' style="color:var(--accent);"' : '') + '>' + escapeHtml(storLine) + '</div>' +
+        '<div class="hint" id="saved-models">' + escapeHtml(smText) + '</div>' +
+        (sm.bytes ? '<div style="margin-top:8px;"><button class="btn btn-sm" onclick="App.deleteModels()">🗑 Delete saved models</button></div>' : '') + '</div>' +
       '<div class="row"><div class="danger-zone"><p><b style="color:var(--text);">Delete all data</b><br>Removes every transcript and stored audio file from this browser. ' + usage + '</p>' +
         '<button class="btn btn-danger btn-sm" onclick="App.wipeAll()">Delete all</button></div></div>' +
       '<div class="hint" style="text-align:center;">VoiceScript Studio · on-device Whisper transcription · no account, no upload, no tracking</div>' +
@@ -3694,6 +3870,10 @@ $('#file-input').addEventListener('change', function() { enqueueFiles(this.files
   window.addEventListener('hashchange', render);
   render();
   updateStorageInfo();
+  const est = await storageEstimate();
+  if (est && est.quota > 0 && est.free < Math.max(300 * 1048576, est.quota * 0.05)) {
+    toast('⚠️', 'Storage for this site is almost full (' + fmtBytes(est.usage) + ' of ' + fmtBytes(est.quota) + '). Open Settings to delete saved AI models or old transcripts — otherwise models cannot be kept and are downloaded again each time.');
+  }
 })();
 </script>
 </body>

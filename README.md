@@ -80,6 +80,14 @@ your computer.
   file is never fetched twice. Settings → Advanced shows how much is saved and
   can delete it. What the app learns about your GPU (which weight precision
   works) is remembered too, so nothing is re-tried and re-downloaded each visit.
+- **Looks after its storage** — a browser gives a site one allowance for
+  everything (transcripts, recordings, saved models). When it runs short, models
+  that are not in use make way, oldest first; weight files that turned out not
+  to work on your GPU are removed; a model that cannot fit at all is not
+  half-written first, and the app says so and offers a smaller one. A failed
+  save never stops a job: it carries on from memory and tells you to export.
+  Settings shows how much is used, how much the browser allows, and what the
+  models take.
 - **Works offline** — after one run (or Settings → Advanced → *Download models
   now*) the page, the AI engine and the models are all stored by the browser, so
   the app starts and transcribes with no network at all.
@@ -188,6 +196,10 @@ small progress record; an interrupted transfer is resumed with a `Range` request
 ranges or the file changed), and a connection that sends nothing for 45 s is
 dropped and retried for as long as the job runs. "Downloading…" is only shown
 while bytes really come from the network; loading a saved model says "Loading".
+Before a download the store checks the browser's allowance (`navigator.storage
+.estimate()`), clearing unused models if needed; private windows and nearly
+full disks get a small allowance, in which case a large model is loaded from
+the network into memory each time and the app explains why.
 
 Model files download once from the Hugging Face Hub (~150 MB for Tiny, ~300 MB
 Base, 0.5–1 GB Small, 1–2 GB Large-v3 Turbo, plus ~35 MB for the speaker models)
@@ -235,7 +247,10 @@ one level deeper: they run the real worker code against
 cutting, streamed progress, per-piece resume, the GPU precision/CPU fallbacks and
 the service worker (isolation, offline start). The download suite starts a small
 file server that drops, stalls and changes files on purpose, and checks that
-every download still ends byte-exact without fetching anything twice.
+every download still ends byte-exact without fetching anything twice. The
+storage suite simulates a full allowance (failing Cache Storage and IndexedDB
+writes) and checks that room is made, nothing half-saved is left behind, and a
+job never stops or gets stuck because of it.
 
 ### Running the tests
 
