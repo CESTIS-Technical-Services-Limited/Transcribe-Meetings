@@ -1,8 +1,10 @@
 /* Headless-Chromium test suite for VoiceScript Studio.
    Run: node e2e.js [filter]
-   Model weights cannot be downloaded in this sandbox, so the Whisper /
-   speaker workers are mocked in the page; everything else (decoders,
-   windowing, resume, speakers, UI, exports, AI streaming) is real. */
+   No model weights are needed: most suites mock the Whisper / speaker
+   engines in the page, and the engine suites run the real worker code
+   against tests/mock-transformers.js (a stand-in for the AI library).
+   Everything else (decoders, windowing, pieces, streaming, resume,
+   speakers, service worker, UI, exports, AI streaming) is real. */
 const { chromium } = (() => { try { return require('playwright'); } catch (e) { return require('/opt/node22/lib/node_modules/playwright'); } })();
 const path = require('path');
 const fs = require('fs');
@@ -35,7 +37,7 @@ window.__mockEngines = function (opts) {
   opts = opts || {};
   const e = __vs.engine, d = __vs.speakerEngine;
   window.__calls = { transcribe: [], diarize: [], speakers: [] };
-  e.ensureLoaded = async (m, cb) => { if (cb) cb({ file: 'x', loaded: 50, total: 100 }); e.loadedKey = 'whisper|' + m + '|'; e.device = 'wasm'; return 'wasm'; };
+  e.ensureLoaded = async (m, cb) => { if (cb) cb({ file: 'x', loaded: 50, total: 100 }); e.device = 'wasm'; e.loadedKey = e._key(m); return 'wasm'; };
   e.transcribe = async (audio, offset) => {
     __calls.transcribe.push(offset);
     if (opts.delay) await new Promise(r => setTimeout(r, opts.delay));
@@ -47,6 +49,17 @@ window.__mockEngines = function (opts) {
   d.resetSpeakers = async () => {};
   d.diarize = async (audio, offset) => { __calls.diarize.push(offset); };
   d.speakers = async (max) => { __calls.speakers.push(max); return { turns: opts.turns || [{ start: 0, end: 12, spk: 0 }, { start: 12, end: 99999, spk: 1 }], count: 2 }; };
+  d.reset = () => {};
+};
+// Real Whisper engine code, fed by the mock AI library; speaker engine mocked.
+window.__useMockLib = function (query, turns) {
+  __vs.CDN_SOURCES.splice(0, 99, location.origin + '/tests/mock-transformers.js' + (query ? '?' + query : ''));
+  const d = __vs.speakerEngine;
+  window.__calls = { diarize: [], speakers: [] };
+  d.ensureSpeakersLoaded = async () => {};
+  d.resetSpeakers = async () => {};
+  d.diarize = async (audio, offset) => { __calls.diarize.push(offset); };
+  d.speakers = async (max) => ({ turns: turns || [{ start: 0, end: 99999, spk: 0 }], count: 1 });
   d.reset = () => {};
 };
 `;
@@ -63,10 +76,13 @@ async function waitStatus(page, status, timeout) {
 async function freshPage(browser, opts) {
   const ctx = await browser.newContext({ acceptDownloads: true, viewport: { width: 1280, height: 900 } });
   const page = await ctx.newPage();
+  if (opts && opts.init) await page.addInitScript(opts.init);
   const errors = [];
   page.on('pageerror', e => errors.push(String(e)));
   page.on('console', m => { if (m.type() === 'error' && !/Failed to load resource|mock engine failure/.test(m.text())) errors.push(m.text()); });
   await page.goto(URL);
+  // the first visit reloads once so the service worker can isolate the page
+  await page.waitForFunction(() => window.crossOriginIsolated && window.__vs && document.querySelector('#dropzone'), null, { timeout: 15000 }).catch(() => {});
   await page.waitForFunction(() => window.__vs && document.querySelector('#dropzone'));
   await page.evaluate(PAGE_HELPERS);
   return { ctx, page, errors };
@@ -344,7 +360,8 @@ suites.graceful = async (browser) => {
   const t = await page.evaluate(() => { const t = __vs.state.transcripts[0]; return { n: t.segments.length, spk: t.segments.map(s => s.spk), count: t.speakerCount }; });
   check('segments present, no speaker labels', t.n === 7 && t.spk.every(s => s == null) && !t.count, JSON.stringify(t));
   check('no speaker UI', (await page.$$('.seg-spk')).length === 0);
-  // real worker boots (loads the engine source) even though the CDN is blocked here
+  // real worker boots (loads the engine source) even though the CDNs are unreachable
+  await page.evaluate(() => __vs.CDN_SOURCES.splice(0, 99, 'http://127.0.0.1:9/blocked-1.js', 'http://127.0.0.1:9/blocked-2.js'));
   const boot = await page.evaluate(async () => {
     const E = __vs.engine.constructor; const e = new E('probe');
     try { await e._request({ type: 'ping' }); return 'booted'; } catch (err) { return 'error: ' + err.message; }
@@ -581,6 +598,177 @@ suites.ui = async (browser) => {
   check('settings persist across reload', await page.evaluate(() => __vs.state.settings.customModel === 'someone/whisper-finetune' && __vs.state.settings.speakers === false));
   await page.selectOption('.rec-opts select', 'mic+system');
   check('record source persists', await page.evaluate(() => __vs.state.settings.recSource === 'mic+system'));
+  check('no page errors', errors.length === 0, errors.join(' | '));
+  await ctx.close();
+};
+
+/* 9. The real engine worker (mock AI library): pieces, streaming, per-piece resume */
+suites.engine = async (browser) => {
+  const { ctx, page, errors } = await freshPage(browser);
+  // piece splitting: cuts land in pauses, pieces fit one Whisper pass, nothing is lost
+  const sp = await page.evaluate(() => {
+    const fake = { postMessage() {}, navigator };
+    new Function('self', document.getElementById('engine-src').textContent)(fake);
+    const W = fake.__internals, SR = 16000;
+    let seed = 3; const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff - 0.5; };
+    const mk = (sec, gaps) => { const x = new Float32Array(sec * SR); for (let i = 0; i < x.length; i++) { const t = i / SR; const g = gaps.some(([a, b]) => t >= a && t < b); x[i] = (g ? 0.002 : 0.5) * rnd(); } return x; };
+    const gaps = [[9, 9.4], [21, 21.6], [26.5, 27], [44, 44.5], [52, 52.8], [70, 70.3], [79.5, 80], [101, 101.5], [118, 118.6], [131, 131.4], [140, 140.5], [150, 150.5]];
+    const a = W.splitPieces(mk(160, gaps));
+    const inGap = a.slice(0, -1).every(([, e]) => gaps.some(([g0, g1]) => e / SR >= g0 && e / SR <= g1));
+    const noGaps = W.splitPieces(mk(95, []));
+    const shortTail = W.splitPieces(mk(31, []));
+    return {
+      n: a.length, inGap, max: Math.max(...a.map(([s, e]) => (e - s) / SR)), cuts: a.map(([, e]) => +(e / SR).toFixed(1)),
+      contiguous: a.every(([s], i) => s === (i ? a[i - 1][1] : 0)) && a[a.length - 1][1] === 160 * SR,
+      one: W.splitPieces(mk(20, [])).length, empty: W.splitPieces(new Float32Array(0)).length,
+      noGapsMax: Math.max(...noGaps.map(([s, e]) => (e - s) / SR)), noGapsN: noGaps.length,
+      tailMin: Math.min(...shortTail.map(([s, e]) => (e - s) / SR)), tailN: shortTail.length,
+    };
+  });
+  check('pieces are cut inside pauses', sp.inGap, JSON.stringify(sp.cuts));
+  check('pieces fit one Whisper pass (≤ 29 s)', sp.max <= 29 && sp.noGapsMax <= 29, sp.max + ' / ' + sp.noGapsMax);
+  check('pieces cover the window with no gap or overlap', sp.contiguous);
+  check('long pieces are preferred (few passes)', sp.n <= 7 && sp.noGapsN === 4, sp.n + ' / ' + sp.noGapsN);
+  check('short audio is one piece; empty audio none', sp.one === 1 && sp.empty === 0);
+  check('no tiny last piece', sp.tailN === 2 && sp.tailMin > 9, sp.tailN + ' / ' + sp.tailMin);
+
+  // a real run: text and progress arrive while a window is still being worked on
+  await page.evaluate(() => { __useMockLib('delay=120'); __vs.state.settings.speakers = true; });
+  await page.setInputFiles('#file-input', path.join(MEDIA, 'long_40min_16k.wav'));
+  const seen = { pcts: new Set(), procs: new Set(), preview: '', firstSeg: null, phase: '' };
+  const t0 = Date.now();
+  while (Date.now() - t0 < 60000) {
+    const s = await page.evaluate(() => { const j = __vs.state.job, t = __vs.state.transcripts[0]; const pv = document.querySelector('#seg-live .seg-live-x'); return { pct: j && j.pct, p: t && t.processedSec, n: t ? t.segments.length : 0, pv: pv ? pv.textContent : '', phase: j ? j.phase : '', ui: (document.querySelector('#proc-pct') || {}).textContent, stats: (document.querySelector('#proc-stats') || {}).textContent, sub: (document.querySelector('#lib-sub-proc') || {}).textContent }; });
+    if (/^Transcribing/.test(s.phase)) {
+      if (s.p < 170) { if (s.pct != null) seen.pcts.add(s.pct); if (s.p > 0) seen.procs.add(s.p); }
+      if (s.pv) seen.preview = s.pv;
+      if (s.n && seen.firstSeg == null) seen.firstSeg = s.p;
+      seen.phase = s.phase; seen.ui = s.ui; seen.stats = s.stats; seen.sub = s.sub;
+    }
+    if (s.p > 215 && s.p < 330) break;
+    await page.waitForTimeout(40);
+  }
+  check('progress moves inside the first window', seen.pcts.size >= 4, [...seen.pcts].join(','));
+  check('checkpoints are saved per piece', seen.procs.size >= 3, [...seen.procs].join(','));
+  check('first text appears before the first window ends', seen.firstSeg != null && seen.firstSeg < 100, seen.firstSeg);
+  check('words are previewed while being written', /Burst/.test(seen.preview), seen.preview);
+  check('percentage shows tenths on long recordings', /^\d+\.\d%$/.test(seen.ui || ''), seen.ui);
+  check('stats show a ticking clock and the device', /\d:\d\d elapsed/.test(seen.stats || '') && /CPU/.test(seen.stats || ''), seen.stats);
+  check('sidebar shows the percentage', /Transcribing… \d/.test(seen.sub || ''), seen.sub);
+  check('CPU engine is multi-threaded when isolated', await page.evaluate(() => self.crossOriginIsolated && __vs.engine.threads === __vs.cpuThreads('whisper') && __vs.engine.threads > 1), await page.evaluate(() => __vs.engine.threads));
+  // stop in the middle of a window, then resume: the rest of that window only
+  await page.click('text=Stop transcription');
+  check('stopped with partial transcript', await waitStatus(page, 'ready', 15000));
+  const part = await page.evaluate(() => { const t = __vs.state.transcripts[0]; return { n: t.segments.length, p: t.processedSec }; });
+  check('stopped mid-window', part.p > 175 && part.p < 340 && part.n >= 3, JSON.stringify(part));
+  await page.evaluate(() => __useMockLib(''));
+  await page.click('.resume-box .btn-primary');
+  check('resume finishes', (await waitJob(page, 120000)) === 'ready');
+  const done = await page.evaluate(() => {
+    const t = __vs.state.transcripts[0];
+    const starts = t.segments.map(s => s.start);
+    return { n: t.segments.length, sorted: starts.every((v, i) => i === 0 || v > starts[i - 1] + 1), ok: starts.every((v, i) => Math.abs(v - (30 + 60 * i)) < 0.1), ends: t.segments.every(s => s.end > s.start && s.end - s.start < 1), text: t.segments[0].text + ' / ' + t.segments[39].text, p: t.processedSec, dur: t.durationSec, spk: t.speakerCount, diar0: __calls.diarize[0], live: !!document.querySelector('#seg-live') };
+  });
+  check('all 40 bursts, none duplicated or lost across the resume', done.n === 40 && done.sorted && done.ok, JSON.stringify(done));
+  check('cue times and text come through', done.ends && /^Burst number \d+ \/ Burst number \d+$/.test(done.text), done.text);
+  check('speakers re-analysed from the start on resume', done.diar0 === 0 && done.spk === 1, done.diar0);
+  check('preview row removed when finished', !done.live);
+  // Whisper leaves a sentence unwritten when it does not finish inside a pass: the next pass must start there
+  const dg = await page.evaluate(async () => {
+    __useMockLib('dangle=6'); __vs.state.settings.speakers = false;
+    const e = __vs.engine; e.reset();
+    await e.ensureLoaded('onnx-community/whisper-tiny');
+    const SR = 16000, x = new Float32Array(150 * SR);
+    let seed = 9; const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff - 0.5; };
+    for (let i = 0; i < x.length; i++) x[i] = 0.001 * rnd();
+    const at = [5, 24, 26.5, 40, 51, 54.5, 77, 80, 99, 108.5, 126, 133, 146, 148.5];   // several fall in the last seconds of a 28 s pass
+    for (const b of at) for (let i = Math.round(b * SR); i < Math.round((b + 0.5) * SR); i++) x[i] = 0.5 * Math.sin(2 * Math.PI * 1000 * i / SR);
+    const dones = [];
+    const cues = await e.transcribe(x, 1000, 'en', 'transcribe', (p) => { if (p.stage === 'piece') dones.push(+(p.done - 1000).toFixed(2)); });
+    return { starts: cues.map(c => +(c.start - 1000).toFixed(1)), at, dones };
+  });
+  check('unfinished sentences are picked up by the next pass (nothing lost or doubled)', dg.starts.length === dg.at.length && dg.starts.every((v, i) => close(v, dg.at[i], 0.6)), JSON.stringify(dg));
+  check('…which restarts where the last sentence ended', dg.dones.length >= 6 && dg.dones.every((d, i) => d > (i ? dg.dones[i - 1] : 0)) && dg.dones[dg.dones.length - 1] === 150 && dg.dones.slice(0, -1).every((d, i) => d - (i ? dg.dones[i - 1] : 0) <= 22.5), JSON.stringify(dg.dones));
+  check('no page errors', errors.length === 0, errors.join(' | '));
+  await ctx.close();
+};
+
+/* 10. GPU trouble: other precisions are tried before the CPU, nothing is transcribed twice */
+suites.gpu = async (browser) => {
+  // a fake WebGPU adapter, and no Worker so the engine runs in the page where the mock library can be inspected
+  const init = `Object.defineProperty(navigator, 'gpu', { configurable: true, value: { requestAdapter: async () => ({ features: { has: (f) => f === 'shader-f16' } }) } }); window.Worker = function () { throw new Error('no workers in this test'); };`;
+  const run = async (query, file) => {
+    const { ctx, page, errors } = await freshPage(browser, { init });
+    await page.evaluate((q) => { __useMockLib(q); __vs.state.settings.speakers = false; }, query);
+    await page.setInputFiles('#file-input', path.join(MEDIA, file));
+    const status = await waitJob(page, 120000);
+    const r = await page.evaluate(() => {
+      const t = __vs.state.transcripts[0], starts = t.segments.map(s => s.start);
+      return { n: t.segments.length, starts, loads: __mock.loads, calls: __mock.calls, device: __vs.engine.device, cpuOnly: __vs.engine.cpuOnly, gpu: __vs.state.gpu, avail: __vs.state.gpuAvailable, err: t.error, threads: __mock.threads };
+    });
+    await ctx.close();
+    return Object.assign(r, { status, errors });
+  };
+  let r = await run('', 'burst_16k_s16_mono.wav');
+  check('GPU is used when available', r.status === 'ready' && r.device === 'webgpu' && r.n === 7 && r.avail, JSON.stringify([r.status, r.device, r.n, r.err]));
+  check('GPU starts with a full-precision decoder (never fp16)', r.loads.length === 1 && r.loads[0] === 'webgpu:fp32/fp32', r.loads.join(' '));
+  r = await run('bad=fp32', 'burst_16k_s16_mono.wav');
+  check('garbage from the GPU → next precision on the GPU', r.status === 'ready' && r.device === 'webgpu' && !r.cpuOnly && r.loads.join(' ') === 'webgpu:fp32/fp32 webgpu:fp32/q4', r.loads.join(' ') + ' ' + r.device);
+  check('…and the window is redone correctly', r.n === 7 && r.starts.every((v, i) => close(v, BT[i], 0.1)), JSON.stringify(r.starts));
+  r = await run('bad=fp32,q4', 'burst_16k_s16_mono.wav');
+  check('every GPU precision bad → CPU', r.status === 'ready' && r.device === 'wasm' && r.cpuOnly && r.gpu === 'wasm' && /^webgpu:fp32\/fp32 webgpu:fp32\/q4 webgpu:fp16\/q4 wasm:/.test(r.loads.join(' ')), r.loads.join(' '));
+  check('…with the full transcript', r.n === 7, r.n);
+  r = await run('throwAfter=3', 'long_40min_16k.wav');
+  const gpuSec = r.calls.filter(c => c.dev === 'webgpu').slice(0, 2).reduce((a, c) => a + c.len, 0), cpuSec = r.calls.filter(c => c.dev === 'wasm').reduce((a, c) => a + c.len, 0);
+  check('GPU error mid-window → CPU carries on', r.status === 'ready' && r.device === 'wasm' && r.cpuOnly, JSON.stringify([r.status, r.device, r.err]));
+  check('…from where the GPU stopped (nothing transcribed twice)', close(gpuSec + cpuSec, 2400, 1) && gpuSec > 30, gpuSec + ' + ' + cpuSec);
+  check('…with all 40 bursts once', r.n === 40 && r.starts.every((v, i) => close(v, 30 + 60 * i, 0.1)), r.n);
+  r = await run('noload=webgpu', 'burst_16k_s16_mono.wav');
+  check('GPU cannot load the model → clean CPU restart', r.status === 'ready' && r.device === 'wasm' && r.cpuOnly && r.n === 7, JSON.stringify([r.status, r.device, r.loads]));
+  check('…multi-threaded', r.threads[r.threads.length - 1] > 1, r.threads.join(','));
+  check('no page errors', r.errors.length === 0, r.errors.join(' | '));
+};
+
+/* 11. Service worker: isolation (multi-core) and offline start; speed tip */
+suites.offline = async (browser) => {
+  const { ctx, page, errors } = await freshPage(browser);
+  check('page is cross-origin isolated via the service worker', await page.evaluate(() => self.crossOriginIsolated === true && typeof SharedArrayBuffer === 'function'));
+  check('worker threads are planned', await page.evaluate(() => __vs.cpuThreads('whisper') > 1 && __vs.cpuThreads('speakers') >= 1));
+  check('multi-core can be switched off', await page.evaluate(() => { __vs.state.settings.multiThread = false; const n = __vs.cpuThreads('whisper'); __vs.state.settings.multiThread = true; return n === 1; }));
+  await page.reload();
+  await page.waitForFunction(() => window.__vs && document.querySelector('#dropzone'));
+  await ctx.setOffline(true);
+  let ok = true;
+  try { await page.reload({ timeout: 15000 }); await page.waitForFunction(() => window.__vs && document.querySelector('#dropzone'), null, { timeout: 10000 }); } catch (e) { ok = false; }
+  check('app starts with no network', ok);
+  check('…and is still isolated', ok && await page.evaluate(() => self.crossOriginIsolated === true));
+  await ctx.setOffline(false);
+  await page.reload();
+  await page.waitForFunction(() => window.__vs && document.querySelector('#dropzone'));
+  await page.evaluate(PAGE_HELPERS);
+
+  // speed tip: a slow CPU job offers a faster level and continues from the checkpoint
+  await page.evaluate(() => { __mockEngines({ delay: 200 }); __vs.state.settings.quality = 'small'; });
+  await page.setInputFiles('#file-input', path.join(MEDIA, 'long_40min_16k.wav'));
+  const t0 = Date.now();
+  while (Date.now() - t0 < 30000) { if (await page.evaluate(() => ((__vs.state.transcripts[0] || {}).processedSec || 0) > 300)) break; await page.waitForTimeout(100); }
+  const tip = await page.evaluate(() => {
+    const j = __vs.state.job, t = __vs.getT(j.tid);
+    __vs.maybeSpeedTip(j, t); const early = !!j.tip;
+    j.workMs = 30000; j.speed = 0.7; j.eta = 2 * 3600; j.tipChecked = false;
+    __vs.maybeSpeedTip(j, t); __vs.updateProcUI();
+    const el = document.querySelector('#proc-tip');
+    return { early, text: el.textContent, shown: getComputedStyle(el).display !== 'none', btn: !!el.querySelector('button') };
+  });
+  check('no tip before the speed is measured', !tip.early);
+  check('slow CPU job explains itself and offers a faster level', tip.shown && tip.btn && /0\.7× real time/.test(tip.text) && /Fast/.test(tip.text) && /no usable GPU/.test(tip.text), tip.text);
+  await page.click('#proc-tip button');
+  await page.waitForFunction(() => __vs.state.job && __vs.getT(__vs.state.job.tid).quality === 'base', null, { timeout: 15000 }).catch(() => {});
+  check('switch restarts the job on the faster level', await page.evaluate(() => __vs.state.settings.quality === 'base' && !!__vs.state.job && __vs.state.job.resumeFrom > 300));
+  await page.evaluate(() => __mockEngines({ delay: 0 }));
+  check('switched job finishes', (await waitJob(page, 120000)) === 'ready');
+  const done = await page.evaluate(() => { const t = __vs.state.transcripts[0], st = t.segments.map(s => Math.round(s.start)); return { n: st.length, ok: st.every((v, i) => v === 30 + 60 * i), q: t.quality, lib: __vs.state.transcripts.length }; });
+  check('…keeping what was already transcribed, with no duplicates', done.n === 40 && done.ok && done.q === 'base' && done.lib === 1, JSON.stringify(done));
   check('no page errors', errors.length === 0, errors.join(' | '));
   await ctx.close();
 };
