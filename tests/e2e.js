@@ -983,6 +983,160 @@ suites.downloads = async (browser) => {
   await ctx.close();
 };
 
+/* 13. Storage: a full browser allowance must not stop, strand or silently repeat anything */
+suites.storage = async (browser) => {
+  const init = `Object.defineProperty(navigator, 'gpu', { configurable: true, value: { requestAdapter: async () => ({ features: { has: (f) => f === 'shader-f16' } }) } }); window.Worker = function () { throw new Error('no workers in this test'); };`;
+  const { ctx, page, errors } = await freshPage(browser, { init });
+  const MB = 1 << 20;
+  const ctl = (q) => page.evaluate(async (u) => (await fetch(u)).json(), FAULT + '/ctl?' + q);
+  // a switchable "storage is full" for Cache Storage and IndexedDB
+  await page.evaluate(() => {
+    const quota = () => new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+    const cput = Cache.prototype.put;
+    Cache.prototype.put = function (req, res) { const u = typeof req === 'string' ? req : req.url; return window.__cacheFull && window.__cacheFull(u) ? Promise.reject(quota()) : cput.call(this, req, res); };
+    const iput = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (v, k) { if (window.__idbFull && window.__idbFull(this.name)) throw quota(); return iput.apply(this, arguments); };
+    window.__store = function () {
+      if (window.__S) return window.__S;
+      const fake = { postMessage(m) { (window.__msgs = window.__msgs || []).push(m); }, navigator };
+      new Function('self', document.getElementById('engine-src').textContent)(fake);
+      const S = fake.__internals.modelStore; S.retryMs = 20; S.stallMs = 1200;
+      return (window.__S = S);
+    };
+    window.__has = async (url) => { const c = await caches.open('voicescript-models-v1'); return !!(await c.match(url + (url.includes('?') ? '&' : '?') + 'vs-meta')); };
+    window.__age = async (url, ms) => { const c = await caches.open('voicescript-models-v1'), k = url + (url.includes('?') ? '&' : '?') + 'vs-meta'; const m = await (await c.match(k)).json(); m.t = Date.now() - ms; await c.put(k, new Response(JSON.stringify(m))); };
+  });
+  const file = (name, size) => FAULT + '/acme/model/resolve/main/onnx/' + name + '?size=' + size;
+
+  // 1. full while downloading → the oldest unused model makes way
+  await ctl('reset=1');
+  const A = file('old-model.onnx', 6 * MB), A2 = file('recent-model.onnx', 2 * MB), B = file('new-model.onnx', 20 * MB);
+  let r = await page.evaluate(async ([A, A2, B]) => {
+    const S = __store();
+    await (await S.match(A)).arrayBuffer(); await (await S.match(A2)).arrayBuffer();
+    S.session.clear();                                    // as if saved in an earlier visit
+    await __age(A, 3600e3);                               // A was last used an hour ago, A2 just now
+    window.__blocked = true;                              // "full" until A has been deleted
+    window.__cacheFull = (u) => /new-model/.test(u) && window.__blocked;
+    const cdel = Cache.prototype.delete;
+    Cache.prototype.delete = function (req) { const u = typeof req === 'string' ? req : req.url; if (/old-model.*vs-meta/.test(u)) window.__blocked = false; return cdel.apply(this, arguments); };
+    const res = await S.match(B), len = res ? (await res.arrayBuffer()).byteLength : 0;
+    Cache.prototype.delete = cdel; window.__cacheFull = null;
+    return { len, a: await __has(A), a2: await __has(A2), b: await __has(B), noSpace: S.noSpace };
+  }, [A, A2, B]);
+  check('storage full during a download → an unused model is deleted and the download is saved', r.len === 20 * MB && !r.a && r.b && !r.noSpace, JSON.stringify(r));
+  check('…the recently used one is kept', r.a2);
+
+  // 2. no room at all → no half-files left behind, clear message, model still usable this session
+  const C = file('too-big.onnx', 12 * MB);
+  r = await page.evaluate(async ([C]) => {
+    const S = __store(); window.__msgs = [];
+    window.__cacheFull = (u) => /too-big/.test(u);
+    const res = await S.match(C);
+    window.__cacheFull = null;
+    const c = await caches.open('voicescript-models-v1');
+    return { hit: !!res, left: (await c.keys()).filter(q => /too-big/.test(q.url)).length, warned: __msgs.some(m => m.warn === 'storage'), noSpace: S.noSpace };
+  }, [C]);
+  check('model that cannot be stored: nothing half-saved is left behind', !r.hit && r.left === 0, JSON.stringify(r));
+  check('…and the user is told why it will download again', r.warned && r.noSpace);
+  await page.evaluate(() => { __store().noSpace = false; });
+
+  // 2b. the allowance is checked before downloading: a model that can never fit is not half-written first
+  await ctl('reset=1&rate=20');
+  const D = file('never-fits.onnx', 30 * MB), E = file('fits-after-clearing.onnx', 18 * MB), F = file('stale.onnx', 25 * MB);
+  r = await page.evaluate(async ([D, E, F]) => {
+    const S = __store(), real = navigator.storage.estimate.bind(navigator.storage);
+    await (await S.match(F)).arrayBuffer(); S.session.clear(); await __age(F, 3600e3);
+    const c = await caches.open('voicescript-models-v1');
+    const count = async (re) => (await c.keys()).filter(q => re.test(q.url)).length;
+    navigator.storage.estimate = async () => ({ quota: 1000 * 1048576, usage: 990 * 1048576 });      // 10 MB free
+    S.session.add(F);                                       // nothing may be cleared: F is "in use"
+    const d = await S.match(D), dParts = await count(/never-fits/);
+    S.noSpace = false; S.session.delete(F);                 // now F (25 MB, unused for an hour) can make way: 35 MB free
+    const e = await S.match(E), eLen = e ? (await e.arrayBuffer()).byteLength : 0;
+    navigator.storage.estimate = real;
+    return { d: !!d, dParts, eLen, f: await __has(F) };
+  }, [D, E, F]);
+  const sentD = (await ctl('rate=0')).log.filter(e => /never-fits/.test(e.path)).reduce((a, e) => a + e.sent, 0);
+  check('a model that cannot fit is not downloaded into storage first', !r.d && r.dParts === 0 && sentD < 30 * MB, JSON.stringify(r) + ' sent ' + sentD);
+  check('…one that fits once an unused model is cleared is saved', r.eLen === 18 * MB && !r.f, JSON.stringify(r));
+
+  // 2c. in a job: the model cannot be kept → it still runs, and a smaller model is offered
+  await ctl('reset=1&rate=15');
+  await page.evaluate((u) => {
+    window.__realEst = navigator.storage.estimate.bind(navigator.storage);
+    navigator.storage.estimate = async () => ({ quota: 1000 * 1048576, usage: 995 * 1048576 });
+    __useMockLib('file=' + encodeURIComponent(u)); __vs.state.settings.speakers = false; __vs.state.settings.quality = 'turbo';
+  }, file('maximum.onnx', 16 * MB));
+  await page.setInputFiles('#file-input', path.join(MEDIA, 'burst_16k_s16_mono.wav'));
+  await page.waitForFunction(() => __vs.state.job && __vs.state.job.tip, null, { timeout: 15000 }).catch(() => {});
+  const tip = await page.evaluate(() => { const el = document.querySelector('#proc-tip'); return el ? el.innerText : ''; });
+  check('model too big for the storage allowance → said plainly, smaller model offered', /“Maximum” model does not fit/.test(tip) && /Switch to “Balanced” and continue/.test(tip), tip);
+  check('…and the job still finishes this time', (await waitJob(page, 60000)) === 'ready' && (await page.evaluate(() => __vs.state.transcripts[0].segments.length)) === 7);
+  await page.evaluate(() => { navigator.storage.estimate = window.__realEst; __vs.engine.reset(); __vs.engine.noSpace = false; __store().noSpace = false; App.go(''); });
+
+  // 3. weights that returned garbage on this GPU are removed once a working precision is found
+  const HF = 'https://huggingface.co/onnx-community/whisper-small/resolve/main/onnx/';
+  await page.evaluate(async (HF) => {
+    const S = __store();
+    for (const f of ['encoder_model.onnx', 'decoder_model_merged.onnx', 'decoder_model_merged_q4.onnx']) await S.put(HF + f, new Response(new Uint8Array(2048)));
+    await (await caches.open('voicescript-models-v1')).put(HF.replace('whisper-small', 'whisper-base') + 'encoder_model.onnx?vs-meta', new Response(JSON.stringify({ size: 1, have: 1, parts: 0, complete: true, t: 1 })));
+    window.__mock = undefined;
+    __useMockLib('bad=fp32&touch=1'); __vs.state.settings.speakers = false; __vs.state.settings.quality = 'small';
+  }, HF);
+  await page.setInputFiles('#file-input', path.join(MEDIA, 'burst_16k_s16_mono.wav'));
+  check('job on the GPU finishes after a precision change', (await waitJob(page, 60000)) === 'ready');
+  await page.waitForTimeout(300);
+  r = await page.evaluate(async (HF) => ({ enc: await __has(HF + 'encoder_model.onnx'), bad: await __has(HF + 'decoder_model_merged.onnx'), good: await __has(HF + 'decoder_model_merged_q4.onnx'), loads: __mock.loads.join(' ') }), HF);
+  check('the unusable weight file is deleted', r.bad === false && r.loads === 'webgpu:fp32/fp32 webgpu:fp32/q4', JSON.stringify(r));
+  check('…the files of the working set are kept', r.enc && r.good, JSON.stringify(r));
+
+  // 4. the recording does not fit → unused models make way; if still not, the job runs anyway
+  await page.evaluate(() => { App.go(''); __mockEngines({}); __vs.state.settings.quality = 'small'; __vs.state.settings.speakers = true; });
+  await page.evaluate(() => { let n = 0; window.__idbFull = (name) => name === 'audio' && n++ < 1; });      // fails once: room is made, then it fits
+  await page.setInputFiles('#file-input', path.join(MEDIA, 'burst_16k_s16_mono.wav'));
+  check('job runs when the recording only fits after making room', (await waitJob(page, 60000)) === 'ready');
+  r = await page.evaluate(async (HF) => { const t = __vs.state.transcripts[0]; return { n: t.segments.length, other: await __has(HF.replace('whisper-small', 'whisper-base') + 'encoder_model.onnx'), mine: await __has(HF + 'encoder_model.onnx'), mem: !!__vs.state.memAudio, audio: !!(await new Promise(res => { const q = indexedDB.open('voicescript'); q.onsuccess = () => { try { const g = q.result.transaction('audio').objectStore('audio').get(t.id); g.onsuccess = () => res(g.result); g.onerror = () => res(null); } catch (e) { res('err'); } }; q.onerror = () => res(null); })) }; }, HF);
+  check('…models of other accuracy levels were cleared, the one in use kept', r.n === 7 && !r.other && r.mine, JSON.stringify(r));
+  check('…and the recording is stored', r.audio === true && !r.mem, JSON.stringify(r));
+
+  await page.evaluate(() => { App.go(''); window.__idbFull = (name) => name === 'audio'; });               // never fits
+  await page.setInputFiles('#file-input', path.join(MEDIA, 'burst_16k_s16_mono.wav'));
+  await page.waitForFunction(() => __vs.state.job && __vs.state.job.warn, null, { timeout: 10000 }).catch(() => {});
+  const warn4 = await page.evaluate(() => __vs.state.job ? __vs.state.job.warn : '(no job)');
+  check('recording cannot be stored → job still runs, with a warning', (await waitJob(page, 60000)) === 'ready' && /recording itself could not be stored/.test(warn4), warn4);
+  await page.waitForTimeout(400);
+  r = await page.evaluate(() => { const t = __vs.state.transcripts[0], p = document.querySelector('#player'); return { n: t.segments.length, mem: !!__vs.state.memAudio, player: p ? p.src.slice(0, 5) : '' }; });
+  check('…transcript complete, audio playable from memory', r.n === 7 && r.mem && r.player === 'blob:', JSON.stringify(r));
+
+  // 5. nothing can be saved at all → still no dead job: it runs from memory and says so
+  await page.evaluate(() => { App.go(''); window.__idbFull = (name) => name === 'audio' || name === 'transcripts'; });
+  await page.setInputFiles('#file-input', path.join(MEDIA, 'burst_16k_s16_mono.wav'));
+  await page.waitForFunction(() => __vs.state.job && __vs.state.job.warn, null, { timeout: 10000 }).catch(() => {});
+  const warn5 = await page.evaluate(() => __vs.state.job ? __vs.state.job.warn : '(no job)');
+  check('storage completely full → the job starts anyway', (await waitJob(page, 60000)) === 'ready' && /only kept while this page stays open/.test(warn5), warn5);
+  r = await page.evaluate(() => { const t = __vs.state.transcripts[0]; return { s: t.status, n: t.segments.length, job: !!__vs.state.job, toasts: document.body.innerText.includes('could not be saved') }; });
+  check('…finishes with the transcript on screen and a prompt to export', r.s === 'ready' && r.n === 7 && !r.job && r.toasts, JSON.stringify(r));
+  await page.evaluate(() => { window.__idbFull = null; });
+
+  // 6. a transcript marked "transcribing" with nothing running is shown as stopped, with a way forward
+  await page.evaluate(() => { const t = __vs.state.transcripts[0]; t.status = 'processing'; App.go(''); App.go('t/' + t.id); });
+  await page.waitForSelector('.err-box', { timeout: 5000 }).catch(() => {});
+  r = await page.evaluate(() => ({ panel: !!document.querySelector('#proc-panel'), err: (document.querySelector('.err-box') || {}).innerText || '', side: document.querySelector('.lib-item .lib-sub').textContent }));
+  check('no empty "Transcribing…" panel without a job', !r.panel && /did not finish|stopped at/.test(r.err) && /Retry|Resume/.test(r.err), JSON.stringify(r));
+  check('…sidebar no longer says Transcribing', !/Transcribing/.test(r.side), r.side);
+
+  // 7. settings show the allowance
+  await page.evaluate(() => App.go(''));
+  await page.click('text=Settings');
+  await page.waitForSelector('#storage-line');
+  const line = await page.textContent('#storage-line');
+  check('settings show how much storage the browser allows', /used of the .* this browser allows the site — .* free/.test(line), line);
+  check('saved models are listed outside "Advanced"', await page.isVisible('#saved-models'));
+  check('no page errors', errors.length === 0, errors.join(' | '));
+  await ctx.close();
+};
+
 (async () => {
   // expose media over http for the long-file tests
   const link = path.join(__dirname, '..', '__media');

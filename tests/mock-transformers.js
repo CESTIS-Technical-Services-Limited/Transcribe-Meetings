@@ -12,6 +12,8 @@
      ?noload=webgpu   loading on that device fails
      ?file=<url>      a "model file" to load through env.customCache, as the real
                       library does for every file of a model
+     ?touch=1         ask env.customCache for the weight files of the precision
+                      being loaded (they must already be in the store)
      ?dangle=6        like Whisper with a sentence that does not finish in the
                       pass: nothing from the last 6 s of a full-length piece is
                       written, and the pass ends with two timestamps in a row   */
@@ -25,7 +27,7 @@ const SR = 16000, TS0 = 50364;
 const G = globalThis;
 G.__mock = G.__mock || { loads: [], calls: [], threads: [], files: [], n: 0 };
 
-export const env = { backends: { onnx: { wasm: { numThreads: 0, wasmPaths: 'https://cdn.jsdelivr.net/npm/x/' } } }, remoteHost: '', remotePathTemplate: '' };
+export const env = { backends: { onnx: { wasm: { numThreads: 0, wasmPaths: 'https://cdn.jsdelivr.net/npm/x/' } } }, remoteHost: 'https://huggingface.co/', remotePathTemplate: '{model}/resolve/{revision}/' };   // the library's defaults
 export class Tensor { constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; } }
 
 function bursts(x) {
@@ -45,6 +47,14 @@ export async function pipeline(task, model, opts) {
   G.__mock.loads.push(dev + ':' + (typeof dtype === 'string' ? dtype : dtype.encoder_model + '/' + dec));
   G.__mock.threads.push(env.backends.onnx.wasm.numThreads);
   if (NOLOAD === dev) throw new Error('mock: no ' + dev + ' build of this model');
+  if (P.get('touch') && env.customCache && typeof dtype !== 'string') {
+    const SUF = { fp32: '', fp16: '_fp16', q8: '_quantized', q4: '_q4' };
+    const base = env.remoteHost + env.remotePathTemplate.replace('{model}', model).replace('{revision}', 'main');
+    for (const f of ['onnx/encoder_model' + SUF[dtype.encoder_model] + '.onnx', 'onnx/decoder_model_merged' + SUF[dec] + '.onnx']) {
+      const r = await env.customCache.match(base + f);
+      if (r) await r.arrayBuffer();
+    }
+  }
   if (P.get('file')) {
     // like the library's getModelFile(): ask the cache, read what it returns, report progress
     const url = P.get('file'), hit = env.useCustomCache && env.customCache ? await env.customCache.match(url) : undefined;
