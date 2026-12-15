@@ -73,6 +73,13 @@ your computer.
   request are processed part by part and merged. Bring your own
   [Anthropic API key](https://console.anthropic.com/); it is stored only in your
   browser and used only when you run an action.
+- **Models download once, for good** — model files are written to the browser's
+  storage in pieces *while* they download. A dropped connection, a stalled
+  transfer, a closed tab or a crashed page continues from the last saved piece
+  (HTTP Range) instead of starting the 0.3–1 GB download again, and a finished
+  file is never fetched twice. Settings → Advanced shows how much is saved and
+  can delete it. What the app learns about your GPU (which weight precision
+  works) is remembered too, so nothing is re-tried and re-downloaded each visit.
 - **Works offline** — after one run (or Settings → Advanced → *Download models
   now*) the page, the AI engine and the models are all stored by the browser, so
   the app starts and transcribes with no network at all.
@@ -173,6 +180,15 @@ network — it only removes the start-up downloads.
    "thanks for watching" boilerplate) and streamed into the transcript view live;
    progress, speed and ETA are shown and checkpointed for resume.
 
+The AI library itself only saves a model file after all of it has arrived, in
+one piece, so the app replaces that part with its own store (`modelStore` in the
+engine source): files are streamed into Cache Storage in 8 MB pieces with a
+small progress record; an interrupted transfer is resumed with a `Range` request
+(checked against the file's ETag, restarted cleanly if the server ignores
+ranges or the file changed), and a connection that sends nothing for 45 s is
+dropped and retried for as long as the job runs. "Downloading…" is only shown
+while bytes really come from the network; loading a saved model says "Loading".
+
 Model files download once from the Hugging Face Hub (~150 MB for Tiny, ~300 MB
 Base, 0.5–1 GB Small, 1–2 GB Large-v3 Turbo, plus ~35 MB for the speaker models)
 and are cached by the browser. The GPU builds are the larger ones.
@@ -217,7 +233,9 @@ streaming and chunking) without downloading model weights. The engine suites go
 one level deeper: they run the real worker code against
 `tests/mock-transformers.js`, a stand-in for the AI library, to check piece
 cutting, streamed progress, per-piece resume, the GPU precision/CPU fallbacks and
-the service worker (isolation, offline start).
+the service worker (isolation, offline start). The download suite starts a small
+file server that drops, stalls and changes files on purpose, and checks that
+every download still ends byte-exact without fetching anything twice.
 
 ### Running the tests
 

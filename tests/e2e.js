@@ -9,6 +9,49 @@ const { chromium } = (() => { try { return require('playwright'); } catch (e) { 
 const path = require('path');
 const fs = require('fs');
 const { execSync } = require('child_process');
+const http = require('http');
+
+// A file server that can misbehave on request, for the model-download tests:
+// drops or stalls connections after N bytes, ignores Range, changes the file.
+const FAULT_PORT = 8082, FAULT = 'http://127.0.0.1:' + FAULT_PORT;
+function startFaultServer() {
+  const fresh = () => ({ log: [], drop: 0, stall: 0, after: 0, noRange: 0, etag: 'v1', rate: 0, status: 0 });
+  let st = fresh();
+  const byteAt = (i, seed) => (i * 31 + seed * 7 + (i >> 8)) & 255;
+  const srv = http.createServer((req, res) => {
+    const u = new (require('url').URL)(req.url, FAULT);
+    const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers': '*', 'Access-Control-Allow-Headers': 'Range', 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'no-store' };
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    if (u.pathname === '/ctl') {
+      if (u.searchParams.has('reset')) st = fresh();
+      for (const [k, v] of u.searchParams) if (k !== 'reset') st[k] = isNaN(+v) ? v : +v;
+      res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors));
+      return res.end(JSON.stringify(st));
+    }
+    const size = +(u.searchParams.get('size') || 0);
+    if (!size || st.status) { res.writeHead(st.status || 404, cors); return res.end('no'); }
+    const seed = st.etag.charCodeAt(st.etag.length - 1);
+    const r = /bytes=(\d+)-/.exec(req.headers.range || ''), ranged = !!r && !st.noRange, start = ranged ? +r[1] : 0;
+    const entry = { range: req.headers.range || '', path: u.pathname, start, sent: 0 }; st.log.push(entry);
+    const h = Object.assign({ 'Content-Type': 'application/octet-stream', 'ETag': '"' + st.etag + '"', 'Accept-Ranges': 'bytes', 'Content-Length': size - start }, cors);
+    if (ranged) h['Content-Range'] = 'bytes ' + start + '-' + (size - 1) + '/' + size;
+    res.writeHead(ranged ? 206 : 200, h);
+    const mode = st.drop > 0 ? (st.drop--, 'drop') : st.stall > 0 ? (st.stall--, 'stall') : '';
+    const stopAt = mode ? start + st.after : Infinity, CH = 262144;
+    let pos = start;
+    const step = () => {
+      if (res.destroyed) return;
+      if (pos >= size) return res.end();
+      if (pos >= stopAt) { if (mode === 'drop') res.destroy(); return; }      // 'stall': keep the socket open and send nothing
+      const n = Math.min(CH, size - pos, stopAt - pos), b = Buffer.allocUnsafe(n);
+      for (let i = 0; i < n; i++) b[i] = byteAt(pos + i, seed);
+      pos += n; entry.sent += n;
+      res.write(b, () => st.rate ? setTimeout(step, st.rate) : setImmediate(step));
+    };
+    step();
+  });
+  return new Promise(resolve => srv.listen(FAULT_PORT, '127.0.0.1', () => resolve(srv)));
+}
 
 const URL = 'http://127.0.0.1:8080/index.html';
 const MEDIA = path.join(__dirname, 'media');
@@ -86,6 +129,11 @@ async function freshPage(browser, opts) {
   await page.waitForFunction(() => window.__vs && document.querySelector('#dropzone'));
   await page.evaluate(PAGE_HELPERS);
   return { ctx, page, errors };
+}
+async function until(fn, timeout, every) {      // poll an async condition from the test side
+  const t0 = Date.now();
+  while (Date.now() - t0 < (timeout || 15000)) { if (await fn()) return true; await new Promise(r => setTimeout(r, every || 60)); }
+  return false;
 }
 async function waitJob(page, timeout) {   // wait for a job to start, then finish
   const t0 = Date.now();
@@ -377,6 +425,7 @@ suites.graceful = async (browser) => {
     const E = __vs.engine.constructor;
     const run = async (mode) => {
       const e = new E('gpu-' + mode), loads = [], calls = [];
+      __vs.state.settings.gpuSkip = {};       // what an earlier run learnt about the GPU is remembered; start clean
       e.worker = { postMessage() {}, terminate() {} };
       e._request = async (msg) => {
         if (msg.type === 'load') { loads.push(msg.forceDevice || 'auto'); return { device: msg.forceDevice === 'wasm' ? 'wasm' : 'webgpu' }; }
@@ -391,7 +440,7 @@ suites.graceful = async (browser) => {
     };
     const prev = __vs.state.gpu;
     const out = { suspect: await run('suspect'), thrown: await run('throw') };
-    __vs.state.gpu = prev;
+    __vs.state.gpu = prev; __vs.state.settings.gpuSkip = {};
     return out;
   });
   for (const k of ['suspect', 'thrown']) {
@@ -727,6 +776,31 @@ suites.gpu = async (browser) => {
   check('GPU cannot load the model → clean CPU restart', r.status === 'ready' && r.device === 'wasm' && r.cpuOnly && r.n === 7, JSON.stringify([r.status, r.device, r.loads]));
   check('…multi-threaded', r.threads[r.threads.length - 1] > 1, r.threads.join(','));
   check('no page errors', r.errors.length === 0, r.errors.join(' | '));
+  // what was learnt about this GPU is remembered on the next visit (no repeated failures and downloads)
+  for (const [query, want, dev] of [['bad=fp32', 'webgpu:fp32/q4', 'webgpu'], ['bad=fp32,q4', 'wasm:fp32/q8', 'wasm']]) {
+    const { ctx, page } = await freshPage(browser, { init });
+    await page.evaluate((q) => { __useMockLib(q); __vs.state.settings.speakers = false; }, query);
+    await page.setInputFiles('#file-input', path.join(MEDIA, 'burst_16k_s16_mono.wav'));
+    await waitJob(page, 60000);
+    await page.evaluate(() => App.go(''));
+    await page.reload();
+    await page.waitForFunction(() => window.__vs && document.querySelector('#dropzone'));
+    await page.evaluate(PAGE_HELPERS);
+    await page.evaluate((q) => { __useMockLib(q); window.__mock = undefined; }, query);
+    await page.setInputFiles('#file-input', path.join(MEDIA, 'burst_16k_s16_mono.wav'));
+    const status = await waitJob(page, 60000);
+    const v = await page.evaluate(() => ({ loads: __mock.loads, device: __vs.engine.device, n: __vs.state.transcripts[0].segments.length, skip: Object.values(__vs.state.settings.gpuSkip) }));
+    check('next visit goes straight to ' + want, status === 'ready' && v.n === 7 && v.device === dev && v.loads.join(' ') === want, JSON.stringify(v));
+    if (dev === 'wasm') {
+      await page.evaluate(() => App.go(''));
+      await page.click('text=Settings');
+      await page.click('details.adv summary');
+      check('settings explain the CPU fallback', /returned unusable text with this model before/.test(await page.textContent('.modal')));
+      await page.click('button:has-text("Reset GPU choices")');
+      check('GPU choices can be reset', await page.evaluate(() => Object.keys(__vs.state.settings.gpuSkip).length === 0 && !__vs.engine.cpuOnly));
+    }
+    await ctx.close();
+  }
 };
 
 /* 11. Service worker: isolation (multi-core) and offline start; speed tip */
@@ -773,11 +847,148 @@ suites.offline = async (browser) => {
   await ctx.close();
 };
 
+/* 12. Model downloads: saved while they arrive, resumed after any interruption, never repeated */
+suites.downloads = async (browser) => {
+  const { ctx, page, errors } = await freshPage(browser);
+  const MB = 1 << 20;
+  const ctl = (q) => page.evaluate(async (u) => (await fetch(u)).json(), FAULT + '/ctl?' + q);
+  // the store from the engine source, with short waits; `__get` downloads through it and checks every byte
+  const HELP = `
+    window.__store = function () {
+      if (window.__S) return window.__S;
+      const fake = { postMessage(m) { (window.__msgs = window.__msgs || []).push(m); }, navigator };
+      new Function('self', document.getElementById('engine-src').textContent)(fake);
+      const S = fake.__internals.modelStore; S.retryMs = 20; S.stallMs = 1200;
+      return (window.__S = S);
+    };
+    window.__get = async function (url, seedChar) {
+      const r = await __store().match(url);
+      if (!r) return { hit: false };
+      const b = new Uint8Array(await r.arrayBuffer()), seed = (seedChar || '1').charCodeAt(0);
+      let bad = -1;
+      for (let i = 0; i < b.length; i++) if (b[i] !== ((i * 31 + seed * 7 + (i >> 8)) & 255)) { bad = i; break; }
+      return { hit: true, len: b.length, bad, clen: r.headers.get('content-length') };
+    };`;
+  await page.evaluate(HELP);
+  const file = (name, size) => FAULT + '/acme/model/resolve/main/onnx/' + name + '?size=' + size;
+  const log = async () => (await ctl('')).log;
+
+  // 1. a clean download is stored and never fetched again
+  await ctl('reset=1');
+  let u = file('clean.onnx', 20 * MB), r = await page.evaluate(([u]) => __get(u), [u]);
+  check('file downloads intact', r.hit && r.len === 20 * MB && r.bad === -1 && r.clen === String(20 * MB), JSON.stringify(r));
+  r = await page.evaluate(([u]) => __get(u), [u]);
+  let lg = await log();
+  check('second load comes from this device (no request)', r.len === 20 * MB && r.bad === -1 && lg.length === 1, lg.length + ' requests');
+  check('progress is reported with the file name', await page.evaluate(() => __msgs.some(m => m.type === 'download' && m.file === 'onnx/clean.onnx' && m.loaded > 0 && m.total === 20 * 1048576)));
+
+  // 2. connection dropped twice: continues from where it stopped
+  await ctl('reset=1&drop=2&after=' + 7 * MB);
+  u = file('drops.onnx', 24 * MB); r = await page.evaluate(([u]) => __get(u), [u]);
+  lg = await log();
+  const sent = lg.reduce((a, e) => a + e.sent, 0);
+  check('dropped connections are resumed', r.hit && r.len === 24 * MB && r.bad === -1, JSON.stringify(r));
+  check('…with Range requests from the saved position', lg.length === 3 && lg[0].range === '' && lg[1].start >= 4 * MB && lg[2].start >= lg[1].start + 4 * MB, JSON.stringify(lg));
+  // (bytes that were on the wire when the connection broke are fetched again, nothing more)
+  check('…so nothing that arrived is downloaded twice', sent >= 24 * MB && sent < 30 * MB, sent);
+  check('…and the user is told', await page.evaluate(() => __msgs.some(m => /retrying/.test(m.note || '')) && __msgs.some(m => /continued from/.test(m.note || ''))));
+
+  // 3. stalled connection: given up on and resumed
+  await ctl('reset=1&stall=1&after=' + 3 * MB);
+  u = file('stall.onnx', 10 * MB); r = await page.evaluate(([u]) => __get(u), [u]);
+  lg = await log();
+  check('a stalled connection is abandoned and resumed', r.hit && r.len === 10 * MB && r.bad === -1 && lg.length === 2 && lg[1].start >= 1 * MB, JSON.stringify([r, lg]));
+
+  // 4. page closed mid-download: the next visit continues
+  await ctl('reset=1&rate=25');
+  u = file('closed.onnx', 40 * MB);
+  await page.evaluate(([u]) => { __get(u); }, [u]);
+  await until(() => page.evaluate(async (u) => { const c = await caches.open('voicescript-models-v1'); const m = await c.match(u + '&vs-meta'); return !!m && (await m.json()).have >= 16 * 1048576; }, u), 30000);
+  await page.reload();
+  await page.waitForFunction(() => window.__vs && document.querySelector('#dropzone'));
+  await page.evaluate(PAGE_HELPERS);
+  await page.evaluate(HELP);
+  await ctl('rate=0');
+  await page.click('text=Settings');
+  await page.waitForSelector('#saved-models', { state: 'attached' });
+  const smText = await page.textContent('#saved-models');
+  check('a part-finished download is kept when the page closes, and shown in settings', /MB of AI model files are saved/.test(smText) && /1 partly downloaded/.test(smText), smText);
+  await page.click('.x-btn');
+  r = await page.evaluate(([u]) => __get(u), [u]);
+  lg = await log();
+  check('…and the next visit continues it', r.hit && r.len === 40 * MB && r.bad === -1 && lg.length === 2 && lg[1].start >= 16 * MB, JSON.stringify([r, lg.map(e => [e.start, e.sent])]));
+
+  // 5. server ignores Range → starts again and still ends up right
+  await ctl('reset=1&drop=1&after=' + 9 * MB + '&noRange=1');
+  u = file('norange.onnx', 18 * MB); r = await page.evaluate(([u]) => __get(u), [u]);
+  check('a server without Range support still works (restart)', r.hit && r.len === 18 * MB && r.bad === -1, JSON.stringify(r));
+
+  // 6. the file changed on the server between the two halves → the stale half is discarded
+  await ctl('reset=1&drop=1&after=' + 9 * MB);
+  u = file('changed.onnx', 18 * MB);
+  await page.evaluate(() => { __store().retryMs = 400; });
+  const pending = page.evaluate(([u]) => __get(u, '2'), [u]);
+  await until(async () => { const l = await log(); return l.length >= 1 && l[0].sent >= 9 * MB; }, 20000, 15);
+  await ctl('etag=v2');
+  r = await pending;
+  await page.evaluate(() => { __store().retryMs = 20; });
+  check('a file that changed mid-download is fetched afresh, not stitched together', r.hit && r.len === 18 * MB && r.bad === -1, JSON.stringify(r));
+
+  // 7. missing file, storage hand-over, copies saved by earlier versions
+  r = await page.evaluate((u) => __get(u), FAULT + '/acme/model/resolve/main/missing.json');
+  check('a file that is not on the server is left to the library', r.hit === false);
+  r = await page.evaluate(async (u) => {
+    const S = __store(), data = new Uint8Array(3 * 1048576).map((_, i) => (i * 31 + 49 * 7 + (i >> 8)) & 255);
+    await S.put(u, new Response(data));
+    return __get(u);
+  }, FAULT + '/acme/model/resolve/main/handed.onnx');
+  check('a file handed over by the library is stored', r.hit && r.len === 3 * MB && r.bad === -1, JSON.stringify(r));
+  r = await page.evaluate(async (u) => {
+    await (await caches.open('transformers-cache')).put(u, new Response(new Uint8Array(1000).map((_, i) => (i * 31 + 49 * 7 + (i >> 8)) & 255)));
+    return __get(u);
+  }, FAULT + '/acme/model/resolve/main/legacy.onnx');
+  check('a model saved by an earlier version is reused, not downloaded again', r.hit && r.len === 1000 && r.bad === -1 && (await log()).every(e => !/legacy/.test(e.path)), JSON.stringify(r));
+
+  // 8. through the real worker: honest labels, and no download on the second job
+  await ctl('reset=1&drop=1&after=' + 6 * MB + '&rate=10');
+  u = file('job.onnx', 16 * MB);
+  await page.evaluate((u) => { __useMockLib('file=' + encodeURIComponent(u)); __vs.state.settings.speakers = false; }, u);
+  await page.setInputFiles('#file-input', path.join(MEDIA, 'burst_16k_s16_mono.wav'));
+  const seen = { phase: '', live: '' };
+  const t0 = Date.now();
+  while (Date.now() - t0 < 60000) {
+    const j = await page.evaluate(() => __vs.state.job && { phase: __vs.state.job.phase, live: __vs.state.job.live });
+    if (!j) { if (Date.now() - t0 > 1500) break; } else { if (/^Downloading/.test(j.phase)) seen.phase = j.phase; if (/retrying|continued/.test(j.live)) seen.live = j.live; }
+    await page.waitForTimeout(30);
+  }
+  const first = await page.evaluate(() => { const t = __vs.state.transcripts[0]; return { s: t.status, n: t.segments.length, e: t.error }; });
+  check('job finishes after an interrupted model download', first.s === 'ready' && first.n === 7, JSON.stringify(first));
+  check('the download is shown as a download, with the interruption', /^Downloading AI model/.test(seen.phase) && /retrying|continued from/.test(seen.live), JSON.stringify(seen));
+  await page.evaluate(() => { App.go(''); __vs.engine.reset(); });
+  const before = (await log()).length;
+  await page.evaluate(() => { window.__phases = []; setInterval(() => { if (__vs.state.job) __phases.push(__vs.state.job.phase); }, 5); });
+  await page.setInputFiles('#file-input', path.join(MEDIA, 'burst_16k_s16_mono.wav'));
+  check('second job finishes', (await waitJob(page, 60000)) === 'ready');
+  check('…without any download', (await log()).length === before, (await log()).length - before);
+  check('…and is not labelled as one', await page.evaluate(() => __phases.length > 0 && !__phases.some(p => /^Downloading/.test(p))), await page.evaluate(() => [...new Set(__phases)].join(' | ')));
+  // delete from settings
+  await page.click('text=Settings');
+  await page.waitForSelector('#saved-models', { state: 'attached' });
+  await page.click('details.adv summary');
+  await page.click('text=Delete saved models');
+  await page.click('#cf-yes');
+  await until(() => page.evaluate(async () => !(await caches.keys()).includes('voicescript-models-v1')), 5000);
+  check('saved models can be deleted', await page.evaluate(async () => !(await caches.keys()).includes('voicescript-models-v1')));
+  check('no page errors', errors.length === 0, errors.join(' | '));
+  await ctx.close();
+};
+
 (async () => {
   // expose media over http for the long-file tests
   const link = path.join(__dirname, '..', '__media');
   try { fs.rmSync(link, { force: true }); } catch (e) {}
   fs.symlinkSync(MEDIA, link);
+  const faultServer = await startFaultServer();
   const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
   try {
     for (const name of Object.keys(suites)) {
@@ -789,6 +1000,7 @@ suites.offline = async (browser) => {
     }
   } finally {
     await browser.close();
+    faultServer.close();
     try { fs.unlinkSync(link); } catch (e) {}
   }
   console.log(results.join('\n'));
