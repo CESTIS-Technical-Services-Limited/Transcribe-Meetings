@@ -6,8 +6,32 @@
 <title>VoiceScript Studio — Private AI Transcription</title>
 <meta name="description" content="Transcribe audio and video with AI, entirely in your browser. Record live or upload MP3/MP4/WAV files. Nothing leaves your device.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎙️</text></svg>">
+<script>
+/* Registers sw.js, which (1) makes the page "cross-origin isolated" so that
+   transcription on the CPU can use several cores, and (2) keeps the app
+   available offline. The first visit reloads once, before anything is
+   started, so the isolation headers take effect. Without sw.js (or when the
+   page is opened as a local file) the app runs as before, single-threaded. */
+(function () {
+  if (!('serviceWorker' in navigator) || !window.isSecureContext || !/^https?:$/.test(location.protocol)) return;
+  var KEY = 'vs-isolation-reload';
+  // Safari lacks the lighter "credentialless" mode; every cross-origin file this page loads is CORS-enabled, so the strict mode works too.
+  var coep = (window.chrome || window.netscape) ? 'credentialless' : 'require-corp';
+  navigator.serviceWorker.register('sw.js?coep=' + coep).then(function () {
+    if (window.crossOriginIsolated) { try { sessionStorage.removeItem(KEY); } catch (e) {} return; }
+    var reload = function () {
+      try { if (sessionStorage.getItem(KEY)) return; sessionStorage.setItem(KEY, '1'); } catch (e) { return; }
+      if (window.__vsBusy && window.__vsBusy()) return;      // never interrupt work; isolation starts on the next visit
+      location.reload();
+    };
+    if (navigator.serviceWorker.controller) reload();
+    else navigator.serviceWorker.addEventListener('controllerchange', reload);
+  }).catch(function () {});
+})();
+</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=DM+Mono:wght@400;500&family=DM+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=DM+Mono:wght@400;500&family=DM+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet" crossorigin="anonymous">
 <style>
 :root {
   --bg: #0b0d13;
@@ -160,7 +184,7 @@ mark { background: rgba(245,166,35,.35); color: inherit; border-radius: 3px; pad
 .ai-out-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--border); font-size: 12px; color: var(--muted); font-family: var(--font-mono); }
 
 /* Processing panel */
-.proc { background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px 22px; margin-bottom: 16px; }
+.proc { background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px 22px; margin-bottom: 16px; position: sticky; top: 10px; z-index: 5; box-shadow: 0 10px 28px rgba(0,0,0,.45); }
 .proc-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .proc-label { font-size: 13px; color: var(--accent); font-family: var(--font-mono); display: flex; align-items: center; gap: 9px; }
 .proc-pct { font-size: 12px; color: var(--muted); font-family: var(--font-mono); }
@@ -235,6 +259,16 @@ mark { background: rgba(245,166,35,.35); color: inherit; border-radius: 3px; pad
 .seg-spk { border: none; background: transparent; color: var(--spk, var(--accent)); font-weight: 700; font-size: 11px; letter-spacing: .6px; text-transform: uppercase; cursor: pointer; padding: 2px 6px; margin: 1px 0 2px; border-radius: 6px; font-family: var(--font-mono); }
 .seg-spk:hover { background: var(--bg3); }
 .proc-warn { margin-top: 10px; font-size: 12px; color: var(--accent); line-height: 1.5; display: none; }
+.proc-tip { margin-top: 12px; padding: 11px 13px; border: 1px solid var(--border2); border-radius: 10px; background: var(--bg3); font-size: 12.5px; line-height: 1.55; color: var(--text); display: none; }
+.proc-tip .btn { margin-top: 9px; }
+.pbar > div { position: relative; overflow: hidden; }
+.pbar.busy > div { min-width: 8px; }
+.pbar.busy > div::after { content: ''; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 30%, rgba(255,255,255,.4) 50%, transparent 70%); background-size: 180px 100%; animation: pbar-sheen 1.5s linear infinite; }
+@keyframes pbar-sheen { from { background-position: -180px 0; } to { background-position: 180px 0; } }
+.seg-live .seg-t { cursor: default; color: var(--accent); }
+.seg-live-x { flex: 1; font-size: 14.5px; line-height: 1.65; padding: 2px 6px; color: var(--muted); font-style: italic; word-break: break-word; }
+.seg-live-x::after { content: ''; display: inline-block; width: 7px; height: 15px; margin-left: 3px; vertical-align: -2px; background: var(--accent); border-radius: 2px; animation: caret 1s steps(2) infinite; }
+@keyframes caret { 50% { opacity: 0; } }
 .resume-box { background: var(--accent-dim); border: 1px solid rgba(245,166,35,.3); border-radius: var(--radius); padding: 12px 16px; margin-bottom: 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; flex-wrap: wrap; }
 .player-extra { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 8px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
 .player-extra select { width: auto; padding: 4px 26px 4px 8px; font-size: 12px; margin-left: 6px; }
@@ -286,6 +320,7 @@ details.adv summary { cursor: pointer; font-size: 11px; color: var(--muted); tex
 'use strict';
 const SR = 16000;
 let mod = null, pipe = null, loadedKey = '', device = null, activeHost = '';
+let wasmThreads = 1, runtimeStarted = false, dtypeIdx = 0, dtypeMore = false, gpuTried = false;
 
 async function loadTransformers(urls) {
   if (mod) return mod;
@@ -310,6 +345,14 @@ function applyHost(m, host) {
   m.env.remoteHost = host || 'https://huggingface.co/';
   m.env.remotePathTemplate = '{model}/resolve/{revision}/';
 }
+// WASM threads need a cross-origin-isolated page (SharedArrayBuffer). The
+// count has to be set before the first model session is created.
+function applyThreads(m, n) {
+  const w = m.env && m.env.backends && m.env.backends.onnx && m.env.backends.onnx.wasm;
+  const iso = typeof crossOriginIsolated !== 'undefined' && !!crossOriginIsolated;
+  wasmThreads = iso && n > 1 ? Math.floor(n) : 1;
+  if (w) w.numThreads = wasmThreads;
+}
 function progressRelay(tag) {
   return function (p) {
     if (p && p.status === 'progress') self.postMessage({ type: 'download', tag: tag, file: p.file || '', loaded: p.loaded || 0, total: p.total || 0 });
@@ -325,18 +368,24 @@ function friendlyLoadError(err, model) {
 
 /* ── Whisper ─────────────────────────────────────────────────── */
 // Weight precision per device, best first. Aggressive quantisation is the
-// main source of misspelt / made-up words: a 4-bit decoder (the old GPU
-// default) and an 8-bit encoder (the old CPU default) both garble words,
-// worst on the smaller models. Each option is tried in turn, so a model
-// repo that lacks a variant still loads.
+// main source of misspelt / made-up words: a 4-bit decoder and an 8-bit
+// encoder both garble words, worst on the smaller models. On WebGPU the
+// half-precision (fp16) *decoder* is avoided altogether: it overflows and
+// writes "!!!!" on many GPUs, which used to push the whole job onto the
+// CPU. Each option is tried in turn, so a model repo that lacks a variant
+// still loads, and the page asks for the next one if a precision turns
+// out to return garbage on this GPU.
 let gpuF16 = false;
 function whisperDtypes(model, dev) {
   const big = /large|turbo|medium/i.test(model);
   if (dev === 'webgpu') {
-    const list = [];
-    if (gpuF16) list.push({ encoder_model: 'fp16', decoder_model_merged: 'fp16' });
-    list.push({ encoder_model: 'fp32', decoder_model_merged: 'fp32' });
-    if (gpuF16) list.push({ encoder_model: 'fp16', decoder_model_merged: 'q4' });
+    // the big encoders are > 2 GB at full precision, so they use fp16 where the GPU has it;
+    // the 24/32-layer decoders of medium / large-v3 are too big for full precision too
+    const enc = big && gpuF16 ? 'fp16' : 'fp32';
+    const decs = big && !/turbo/i.test(model) ? ['q4', 'fp32'] : ['fp32', 'q4'];
+    const list = decs.map(d => ({ encoder_model: enc, decoder_model_merged: d }));
+    if (gpuF16 && enc !== 'fp16') list.push({ encoder_model: 'fp16', decoder_model_merged: 'q4' });
+    if (enc === 'fp16') list.push({ encoder_model: 'fp32', decoder_model_merged: 'q4' });
     return list;
   }
   if (big) return [{ encoder_model: 'q8', decoder_model_merged: 'q8' }];
@@ -346,6 +395,8 @@ function whisperDtypes(model, dev) {
 async function loadWhisper(msg) {
   const m = await loadTransformers(msg.cdnUrls);
   applyHost(m, msg.host);
+  const skip = msg.skipDtypes || 0;      // GPU precision options already found to misbehave
+  gpuTried = false;
   if (!device || msg.forceDevice) {
     if (msg.forceDevice === 'wasm') device = 'wasm';
     else {
@@ -357,19 +408,25 @@ async function loadWhisper(msg) {
       } catch (err) { device = 'wasm'; }
     }
   }
-  const wantKey = msg.model + '|' + device + '|' + activeHost;
+  // Threads are fixed once the WASM runtime starts, i.e. at the first load.
+  if (!runtimeStarted) applyThreads(m, device === 'wasm' ? (msg.threads || 0) : 1);
+  const wantKey = msg.model + '|' + device + '|' + activeHost + '|' + skip;
   if (loadedKey !== wantKey) {
+    runtimeStarted = true;
     if (pipe && pipe.dispose) { try { await pipe.dispose(); } catch (e) {} }
     pipe = null; loadedKey = '';
     const onProg = progressRelay('whisper');
     const tryLoad = async (dev) => {
       let lastErr = null;
-      for (const dtype of whisperDtypes(msg.model, dev)) {
+      const list = whisperDtypes(msg.model, dev);
+      for (let i = dev === 'webgpu' ? Math.min(skip, list.length) : 0; i < list.length; i++) {
         try {
-          return await m.pipeline('automatic-speech-recognition', msg.model, { device: dev, dtype: dtype, progress_callback: onProg });
-        } catch (err) { lastErr = err; console.warn('Whisper load failed with dtype ' + JSON.stringify(dtype) + ', trying the next option.', err); }
+          const p = await m.pipeline('automatic-speech-recognition', msg.model, { device: dev, dtype: list[i], progress_callback: onProg });
+          dtypeIdx = i; dtypeMore = dev === 'webgpu' && i + 1 < list.length;
+          return p;
+        } catch (err) { lastErr = err; console.warn('Whisper load failed with dtype ' + JSON.stringify(list[i]) + ', trying the next option.', err); }
       }
-      throw lastErr;
+      throw lastErr || new Error('No usable GPU precision left for this model');
     };
     try {
       pipe = await tryLoad(device);
@@ -378,11 +435,11 @@ async function loadWhisper(msg) {
       // trouble) falls back to the CPU build of the same model.
       if (device === 'webgpu') {
         console.warn('WebGPU model load failed, using the CPU instead.', err);
-        device = 'wasm';
+        device = 'wasm'; gpuTried = true;
         try { pipe = await tryLoad('wasm'); } catch (err2) { throw friendlyLoadError(err2, msg.model); }
       } else { throw friendlyLoadError(err, msg.model); }
     }
-    loadedKey = msg.model + '|' + device + '|' + activeHost;
+    loadedKey = msg.model + '|' + device + '|' + activeHost + '|' + skip;
   }
   return device;
 }
@@ -441,12 +498,14 @@ function isBoilerplate(t) {
 }
 
 // Whisper's own language identification: one decoder step after
-// <|startoftranscript|>, scored over the language tokens. Up to three of
-// the loudest non-overlapping 30 s stretches are scored and their
-// probabilities summed, so one noisy or speech-free stretch cannot lock
-// the whole recording into the wrong language (which turns every word
-// into gibberish). (transformers.js does not do this itself — without a
+// <|startoftranscript|>, scored over the language tokens. The loudest
+// 30 s stretch is scored first; unless Whisper is confident about it, up
+// to two more non-overlapping stretches are scored and the probabilities
+// summed, so one noisy or speech-free stretch cannot lock the whole
+// recording into the wrong language (which turns every word into
+// gibberish). (transformers.js does not do this itself — without a
 // language it silently assumes English.)
+const LANG_CONFIDENT = 0.8;
 async function detectLanguage(audio) {
   const model = pipe.model, gc = (model && model.generation_config) || {};
   const langs = gc.lang_to_id;
@@ -471,6 +530,7 @@ async function detectLanguage(audio) {
   }
   const sot = gc.decoder_start_token_id;
   const keys = Object.keys(langs), score = new Float64Array(keys.length);
+  let confident = false;
   for (const start of starts) {
     const inputs = await pipe.processor(audio.subarray(start, Math.min(audio.length, start + N)));
     const out = await model({ input_features: inputs.input_features, decoder_input_ids: new mod.Tensor('int64', BigInt64Array.from([BigInt(sot)]), [1, 1]) });
@@ -481,9 +541,12 @@ async function detectLanguage(audio) {
       let mx = -Infinity;
       const v = keys.map(k => { const x = Number(logits.data[base + langs[k]]); if (x > mx) mx = x; return x; });
       let z = 0; for (const x of v) z += Math.exp(x - mx);
-      for (let i = 0; i < v.length; i++) { const pr = Math.exp(v[i] - mx) / z; if (isFinite(pr)) score[i] += pr; }
+      let top = 0;
+      for (let i = 0; i < v.length; i++) { const pr = Math.exp(v[i] - mx) / z; if (isFinite(pr)) { score[i] += pr; if (pr > top) top = pr; } }
+      if (start === starts[0] && top >= LANG_CONFIDENT) confident = true;
     }
     for (const k in out) { if (out[k] && typeof out[k].dispose === 'function') { try { out[k].dispose(); } catch (e) {} } }
+    if (confident) break;      // each extra stretch costs a full encoder pass
   }
   let code = null, bv = 0;
   for (let i = 0; i < keys.length; i++) if (score[i] > bv) { bv = score[i]; code = keys[i]; }
@@ -492,13 +555,60 @@ async function detectLanguage(audio) {
 // Non-speech markers Whisper writes into otherwise good text.
 const INLINE_TAGS = /\s*[\[(](?:blank[_ ]audio|silence|no speech|inaudible)[\])]\s*/gi;
 
+// A window (about two minutes) is worked through in pieces of at most 28 s,
+// each one Whisper pass, cut at the longest pauses. Cutting in pauses needs
+// no overlap between pieces, so almost nothing is transcribed twice (the old
+// fixed 30 s chunks overlapped by a third) and there are no seams to stitch
+// — and each finished piece is reported straight away.
+const PIECE_MAX = 28 * SR, PIECE_MIN = 14 * SR, PIECE_LAST = 29 * SR;
+// Returns a function that gives the end of the piece starting at `pos`.
+function pieceCutter(x) {
+  const n = x.length, hop = Math.round(0.05 * SR), nf = Math.floor(n / hop);
+  let e = null;
+  const energies = () => {
+    e = new Float32Array(nf);
+    for (let f = 0; f < nf; f++) { let a = 0; for (let j = f * hop, end = j + hop; j < end; j += 2) a += x[j] * x[j]; e[f] = a; }
+  };
+  // loudness of the loudest frame within ±100 ms: low only inside a real pause
+  const quiet = (f) => { let m = 0; for (let k = Math.max(0, f - 2); k <= Math.min(nf - 1, f + 2); k++) if (e[k] > m) m = e[k]; return m; };
+  // the window is level-normalised (speech peaks near 0.25), so this is about 28 dB below speech
+  const PAUSE = 0.01 * 0.01 * (hop / 2);
+  return function (pos) {
+    if (n - pos <= PIECE_LAST) return n;
+    if (!e) energies();
+    let lo = pos + PIECE_MIN, hi = pos + PIECE_MAX;
+    // close to the end: cut near the middle so the last piece is not a fragment
+    if (n - pos < PIECE_MAX + 6 * SR) { const mid = pos + ((n - pos) >> 1); lo = mid - 5 * SR; hi = mid + 5 * SR; }
+    const f0 = Math.ceil(lo / hop), f1 = Math.min(nf - 1, Math.floor(hi / hop));
+    let best = f0, bestQ = Infinity;
+    for (let f = f0; f <= f1; f++) { const q = quiet(f); if (q < bestQ) { bestQ = q; best = f; } }
+    // of the pauses, take the latest: longer pieces mean fewer passes
+    const thr = Math.max(bestQ * 2, PAUSE);
+    for (let f = f1; f > best; f--) if (quiet(f) <= thr) { best = f; break; }
+    return Math.min(n, best * hop + (hop >> 1));
+  };
+}
+// At least a quarter of a second at speech level (the window is normalised to peaks near 0.25).
+function hasSound(x) {
+  const F = 320; let loud = 0;
+  for (let o = 0; o + F <= x.length; o += F) {
+    let a = 0; for (let j = o; j < o + F; j += 2) a += x[j] * x[j];
+    if (a / (F / 2) > 0.02 * 0.02 && ++loud >= 12) return true;
+  }
+  return false;
+}
+function splitPieces(x) {
+  const cut = pieceCutter(x), pieces = [];
+  for (let pos = 0; pos < x.length;) { const end = cut(pos); pieces.push([pos, end]); pos = end; }
+  return pieces;
+}
+
 async function transcribe(msg) {
   if (!pipe) throw new Error('Model not loaded');
   const gc = (pipe.model && pipe.model.generation_config) || {};
   const multilingual = !!gc.is_multilingual;
+  const note = (o) => { o.type = 'progress'; o.id = msg.id; self.postMessage(o); };
   const opts = {
-    chunk_length_s: 30,
-    stride_length_s: 5,
     return_timestamps: true,
     // No no_repeat_ngram_size: it bans any repeated run of sub-word tokens,
     // so ordinary repeated phrases ("I don't know, I don't know") force
@@ -509,30 +619,92 @@ async function transcribe(msg) {
   if (multilingual) {
     opts.task = msg.task || 'transcribe';
     if (!language && msg.detect) {
+      note({ stage: 'language' });
       try { detected = await detectLanguage(msg.audio); } catch (err) { console.warn('Language detection failed; assuming English.', err); }
       language = detected;
+      if (detected) note({ stage: 'language', language: detected });
     }
     if (language) opts.language = language;
   }
-  const result = await pipe(msg.audio, opts);
-  const raw = (result && result.chunks && result.chunks.length) ? result.chunks : [{ text: (result && result.text) || '', timestamp: [0, null] }];
+  const audio = msg.audio, all = [], cutFrom = pieceCutter(audio);
+  const eos = Number(gc.eos_token_id) > 0 ? Number(gc.eos_token_id) : 50256;
+  let rawAll = '', prev = '';
+  for (let a = 0, b = 0; a < audio.length; a = b) {
+    b = cutFrom(a);
+    const piece = audio.subarray(a, b), base = msg.offset + a / SR, len = (b - a) / SR;
+    // Words are streamed while Whisper writes them, with the timestamp it
+    // has reached, so the page can show text and move the progress bar
+    // inside a piece instead of waiting for it to finish.
+    let mark = 0, lastPost = 0, first = true, tailStamps = 0, lastStamp = 0;
+    const ids = [], tok = pipe.tokenizer;
+    const tsBegin = tok && typeof tok.timestamp_begin === 'number' ? tok.timestamp_begin : Infinity;
+    const run = Object.assign({}, opts);
+    if (tok && typeof tok.decode === 'function') {
+      // (Not the library's WhisperTextStreamer: in this version it throws
+      // when a timestamp arrives before any text.)
+      run.streamer = {
+        put(value) {
+          if (first) { first = false; return; }            // the prompt tokens
+          try {
+            for (const v of (value && value[0]) || []) {
+              const n = Number(v);
+              if (n >= tsBegin) { const t = (n - tsBegin) * 0.02; if (t > mark) mark = t; lastStamp = t; tailStamps++; }
+              else if (n < eos) { ids.push(n); tailStamps = 0; }      // ids from eos up are control tokens
+            }
+            const now = Date.now();
+            if (now - lastPost < 160) return;
+            lastPost = now;
+            note({ stage: 'decode', at: base + Math.min(mark, len), live: ids.length ? tok.decode(ids, { skip_special_tokens: true }) : '' });
+          } catch (e) {}                                     // never let the preview break a transcription
+        },
+        end() {},
+      };
+    }
+    note({ stage: 'decode', at: base, live: '' });
+    const result = await pipe(piece, run);
+    const raw = (result && result.chunks && result.chunks.length) ? result.chunks : [{ text: (result && result.text) || '', timestamp: [0, null] }];
+    const cues = [];
+    const keep = (chunks, from) => {
+      for (const c of chunks) {
+        rawAll += c.text || '';
+        const t = collapseRepeats((c.text || '').replace(INLINE_TAGS, ' ').trim());
+        if (!t) continue;
+        if (isHallucinated(t) || isBoilerplate(t)) continue;
+        if (t === prev && t.length > 8) continue;
+        prev = t;
+        const ts = c.timestamp || [0, null];
+        const s = Math.min(len, from + ((typeof ts[0] === 'number' && isFinite(ts[0])) ? ts[0] : 0));
+        const en = Math.min(len, (typeof ts[1] === 'number' && isFinite(ts[1])) ? from + ts[1] : len);
+        cues.push({ start: base + s, end: base + Math.max(en, Math.min(len, s + 0.2)), text: t });
+      }
+    };
+    keep(raw, 0);
+    // Whisper closes a pass with two timestamps in a row when the next
+    // sentence does not finish inside it; that sentence is left unwritten.
+    if (tailStamps >= 2 && lastStamp < len - 0.5) {
+      if (lastStamp >= 1 && b < audio.length) {
+        // It belongs to the next pass, which therefore starts at that point
+        // instead of at the cut (as in Whisper's own long-form decoding).
+        b = a + Math.round(lastStamp * SR);
+      } else {
+        // No later audio to complete it with (end of the window), or the
+        // pass got nowhere: write the rest without timestamps, a mode in
+        // which Whisper transcribes everything it hears.
+        const rest = piece.subarray(Math.round(lastStamp * SR));
+        if (hasSound(rest)) {
+          const r2 = await pipe(rest, Object.assign({}, opts, { return_timestamps: false }));
+          keep([{ text: (r2 && r2.text) || '', timestamp: [0, null] }], lastStamp);
+        }
+      }
+    }
+    for (const c of cues) all.push(c);
+    note({ stage: 'piece', done: msg.offset + b / SR, cues: cues });
+  }
   // A broken GPU path (fp16 overflow, driver bugs) yields text made only of
   // punctuation such as "!!!!!!" for audio that has speech in it.
-  const allText = raw.map(c => c.text || '').join('').replace(/\s+/g, '');
-  const suspect = allText.length >= 3 && /^[\p{P}\p{S}]+$/u.test(allText);
-  const cues = []; let prev = '';
-  for (const c of raw) {
-    const t = collapseRepeats((c.text || '').replace(INLINE_TAGS, ' ').trim());
-    if (!t) continue;
-    if (isHallucinated(t) || isBoilerplate(t)) continue;
-    if (t === prev && t.length > 8) continue;
-    prev = t;
-    const ts = c.timestamp || [0, null];
-    const s = (typeof ts[0] === 'number' && isFinite(ts[0])) ? ts[0] : 0;
-    const en = (typeof ts[1] === 'number' && isFinite(ts[1])) ? ts[1] : s + 4;
-    cues.push({ start: msg.offset + s, end: msg.offset + Math.max(en, s + 0.2), text: t });
-  }
-  return { cues: cues, language: detected, suspect: suspect, device: device };
+  const flat = rawAll.replace(/\s+/g, '');
+  const suspect = !all.length && flat.length >= 3 && /^[\p{P}\p{S}]+$/u.test(flat);
+  return { cues: all, language: detected, suspect: suspect, device: device };
 }
 
 /* ── Speaker diarization ─────────────────────────────────────── */
@@ -709,11 +881,12 @@ self.onmessage = async function (e) {
   try {
     if (msg.type === 'load') {
       const dev = await loadWhisper(msg);
-      self.postMessage({ type: 'loaded', id: msg.id, device: dev });
+      self.postMessage({ type: 'loaded', id: msg.id, device: dev, threads: dev === 'wasm' ? wasmThreads : 0, dtype: dtypeIdx, more: dtypeMore, gpuTried: gpuTried });
     } else if (msg.type === 'transcribe') {
       const out = await transcribe(msg);
       self.postMessage({ type: 'result', id: msg.id, cues: out.cues, language: out.language, suspect: out.suspect, device: out.device });
     } else if (msg.type === 'loadDiar') {
+      if (!runtimeStarted) { applyThreads(await loadTransformers(msg.cdnUrls), msg.threads || 0); runtimeStarted = true; }
       await loadDiar(msg);
       self.postMessage({ type: 'loaded', id: msg.id, device: 'wasm' });
     } else if (msg.type === 'resetDiar') {
@@ -732,7 +905,7 @@ self.onmessage = async function (e) {
     self.postMessage({ type: 'error', id: msg && msg.id, message: (err && err.message) || String(err) });
   }
 };
-self.__internals = { clusterItems, finalizeSpeakers, D, isHallucinated, isBoilerplate, collapseRepeats, whisperDtypes, mp3: null };
+self.__internals = { clusterItems, finalizeSpeakers, D, isHallucinated, isBoilerplate, collapseRepeats, whisperDtypes, splitPieces, pieceCutter, mp3: null };
 self.postMessage({ type: 'boot' });
 </script>
 <script>
@@ -858,6 +1031,7 @@ const DEFAULT_SETTINGS = {
   customModel: '', modelHost: '',          // advanced: any ONNX Whisper repo id / model mirror
   exportTs: false, liveCaptions: true, recSource: 'mic',
   useGpu: true,                            // WebGPU when available; off = always CPU
+  multiThread: true,                       // use several CPU cores when the page is cross-origin isolated
 };
 const state = {
   transcripts: [],           // full records, newest first
@@ -870,16 +1044,18 @@ const state = {
   tvTab: 'transcript',
   tvSearch: '',
   follow: true,
-  gpu: null,                 // 'webgpu' | 'wasm' | null (unknown yet)
+  gpu: null,                 // 'webgpu' | 'wasm' | null (unknown yet): what jobs run on
+  gpuAvailable: false,       // the browser offers a WebGPU adapter at all
   wakeLock: null,
 };
 
 const MODELS = {
-  tiny:  { id: 'onnx-community/whisper-tiny',           label: 'Fastest — Tiny (~50 MB)',            size: '~50 MB' },
-  base:  { id: 'onnx-community/whisper-base',           label: 'Fast — Base (~80 MB)',               size: '~80 MB' },
-  small: { id: 'onnx-community/whisper-small',          label: 'Balanced — Small (~250 MB)',         size: '~250 MB' },
-  turbo: { id: 'onnx-community/whisper-large-v3-turbo', label: 'Maximum — Large-v3 Turbo (~600 MB)', size: '~600 MB' },
-  large: { id: 'onnx-community/whisper-large-v3',       label: 'Ultimate — Large-v3 (~1.6 GB, GPU only)', size: '~1.6 GB' },
+  // download sizes are for the full-precision weights the engine actually uses (CPU – GPU)
+  tiny:  { id: 'onnx-community/whisper-tiny',           label: 'Fastest — Tiny (~150 MB)',           size: '~150 MB' },
+  base:  { id: 'onnx-community/whisper-base',           label: 'Fast — Base (~300 MB)',              size: '~300 MB' },
+  small: { id: 'onnx-community/whisper-small',          label: 'Balanced — Small (~0.5–1 GB)',       size: '~0.5–1 GB' },
+  turbo: { id: 'onnx-community/whisper-large-v3-turbo', label: 'Maximum — Large-v3 Turbo (~1–2 GB)', size: '~1–2 GB' },
+  large: { id: 'onnx-community/whisper-large-v3',       label: 'Ultimate — Large-v3 (~2 GB, GPU only)', size: '~2 GB' },
   custom:{ id: '',                                      label: 'Custom model (Settings → Advanced)', size: '' },
 };
 function activeModelId(quality) {
@@ -933,6 +1109,19 @@ function createInlineEngine() {
   return host;
 }
 
+// How many WASM threads each engine may use. Threads need a cross-origin-
+// isolated page (see the service-worker bootstrap in <head>); without it
+// everything runs on one core. Hyper-threads add little for this kind of
+// number crunching, so about half the logical cores go to Whisper and one
+// or two are left for speaker analysis, which runs alongside it.
+function cpuThreads(role) {
+  if (!self.crossOriginIsolated || state.settings.multiThread === false) return 1;
+  const cores = navigator.hardwareConcurrency || 4;
+  if (role !== 'speakers' && state.settings.cpuThreads > 0) return Math.min(16, Math.floor(state.settings.cpuThreads));   // manual override (console / tests)
+  if (role === 'speakers') return cores >= 12 ? 2 : 1;
+  return Math.max(1, Math.min(8, cores <= 4 ? cores - 1 : Math.ceil(cores / 2)));
+}
+
 class Engine {
   constructor(role) {
     this.role = role;
@@ -942,6 +1131,10 @@ class Engine {
     this.pending = new Map();
     this.onDownload = null;
     this.cpuOnly = false;      // set after the GPU path misbehaved this session
+    this.cpuReason = '';       // why, for the settings screen
+    this.gpuSkip = 0;          // GPU precision options that returned garbage on this machine
+    this.gpuMore = false;      // another GPU precision is left to try
+    this.threads = 0;          // WASM threads in use (CPU device)
     this.modelId = null;
     this.lastLanguage = null;  // language Whisper detected on the last request
   }
@@ -981,6 +1174,10 @@ class Engine {
     if (msg.type === 'download') { if (this.onDownload) this.onDownload(msg); return; }
     const op = msg.id != null ? this.pending.get(msg.id) : null;
     if (!op) return;
+    if (msg.type === 'progress') {          // interim news about a request that is still running
+      if (op.onProgress) { try { op.onProgress(msg); } catch (e) { console.error(e); } }
+      return;
+    }
     this.pending.delete(msg.id);
     if (msg.type === 'error') op.reject(new Error(msg.message || 'Engine error'));
     else op.resolve(msg);
@@ -989,66 +1186,122 @@ class Engine {
     for (const op of this.pending.values()) op.reject(err);
     this.pending.clear();
   }
-  async _request(msg, transfer) {
+  async _request(msg, transfer, onProgress) {
     if (!this.worker) await this._spawn();
     msg.id = uid();
     return new Promise((resolve, reject) => {
-      this.pending.set(msg.id, { resolve, reject });
+      this.pending.set(msg.id, { resolve, reject, onProgress: onProgress || null });
       try { this.worker.postMessage(msg, transfer || []); }
       catch (e) { try { this.worker.postMessage(msg); } catch (e2) { this.pending.delete(msg.id); reject(e2); } }
     });
   }
   get busy() { return this.pending.size > 0; }
+  _key(modelId) { return 'whisper|' + modelId + '|' + (state.settings.modelHost || '').trim() + '|' + this.gpuSkip + '|' + cpuThreads('whisper'); }
+  isLoaded(modelId) {
+    const cpu = this.cpuOnly || state.settings.useGpu === false;
+    return this.loadedKey === this._key(modelId) && !!this.device && (!cpu || this.device === 'wasm');
+  }
   async ensureLoaded(modelId, onDownload) {
     this.onDownload = onDownload || null;
     const host = (state.settings.modelHost || '').trim();
-    const cpu = this.cpuOnly || state.settings.useGpu === false;
-    const key = 'whisper|' + modelId + '|' + host;
-    if (this.loadedKey === key && this.device && (!cpu || this.device === 'wasm')) { this.onDownload = null; return this.device; }
-    if (!cpu && this.device === 'wasm' && this.worker) this.reset();   // GPU re-enabled: start a fresh worker
-    const res = await this._request({ type: 'load', model: modelId, cdnUrls: CDN_SOURCES, host, forceDevice: cpu ? 'wasm' : null });
+    let cpu = this.cpuOnly || state.settings.useGpu === false;
+    const threads = cpuThreads('whisper');
+    const key = this._key(modelId);
+    if (this.isLoaded(modelId)) { this.onDownload = null; return this.device; }
+    // The device and the thread count are fixed when a worker starts its
+    // runtime, so changing either means a fresh worker.
+    if (this.worker && this.device && ((!cpu && this.device === 'wasm') || (this.device === 'wasm' && this.threads !== threads))) this.reset();
+    const load = () => this._request({ type: 'load', model: modelId, cdnUrls: CDN_SOURCES, host, forceDevice: cpu ? 'wasm' : null, threads, skipDtypes: this.gpuSkip });
+    let res = await load();
+    if (!cpu && res.device === 'wasm' && res.gpuTried) {
+      // The GPU refused the model inside the worker, which leaves its runtime
+      // single-threaded: restart cleanly on the CPU (the files are cached).
+      this.reset();
+      this.cpuOnly = cpu = true;
+      this.cpuReason = 'The graphics card could not load this model, so the CPU is being used.';
+      this.onDownload = onDownload || null;
+      res = await load();
+    }
     this.loadedKey = key;
     this.modelId = modelId;
     this.device = res.device;
+    this.threads = res.threads || (res.device === 'wasm' ? 1 : 0);
+    this.gpuMore = res.device === 'webgpu' && !!res.more;
+    if (res.device === 'webgpu' && res.dtype != null) this.gpuDtype = res.dtype;
     this.onDownload = null;
     return res.device;
   }
-  // The GPU produced an error or garbage: restart the worker on the CPU
-  // for the rest of this session.
+  // The GPU produced an error or garbage. Garbage is nearly always a
+  // precision problem, so the next precision is tried on the GPU first;
+  // otherwise (or when none is left) the worker restarts on the CPU for
+  // the rest of this session.
+  async recover(reason, garbage) {
+    const modelId = this.modelId;
+    if (garbage && this.device === 'webgpu' && this.gpuMore) {
+      console.warn('WebGPU returned unusable text; trying another weight precision on the GPU.', reason);
+      this.gpuSkip = (this.gpuDtype || 0) + 1;
+      toast('⚠️', 'Your graphics card returned unusable text with these model weights — trying a different precision (one extra download).');
+      try { await this.ensureLoaded(modelId, this.onRecoverDownload || null); state.gpu = this.device; return; }
+      catch (err) { if (/^cancelled$/i.test((err && err.message) || '')) throw err; console.warn(err); }
+    }
+    await this.fallbackToCpu(reason);
+  }
   async fallbackToCpu(reason) {
     console.warn('WebGPU transcription failed, switching to the CPU.', reason);
     const modelId = this.modelId;
     this.reset();
     this.cpuOnly = true;
+    this.cpuReason = 'The graphics card reported an error this session (' + String((reason && reason.message) || reason).slice(0, 120) + '), so the CPU is being used.';
     state.gpu = 'wasm';
     toast('⚠️', 'Your graphics card returned an error, so transcription switched to the CPU. It will be slower but accurate.');
-    await this.ensureLoaded(modelId);
+    await this.ensureLoaded(modelId, this.onRecoverDownload || null);
   }
   async ensureSpeakersLoaded(onDownload) {
     this.onDownload = onDownload || null;
     const host = (state.settings.modelHost || '').trim();
-    const key = 'speakers|' + host;
+    const threads = cpuThreads('speakers');
+    const key = 'speakers|' + host + '|' + threads;
     if (this.loadedKey === key) { this.onDownload = null; return; }
-    await this._request({ type: 'loadDiar', cdnUrls: CDN_SOURCES, host });
+    if (this.worker && this.loadedKey) this.reset();
+    await this._request({ type: 'loadDiar', cdnUrls: CDN_SOURCES, host, threads });
     this.loadedKey = key;
     this.onDownload = null;
   }
-  async transcribe(audio, offsetSec, language, task) {
+  // Transcribes one window. `onProgress` hears about it while it runs:
+  //   { stage: 'language', language? }        language detection started / finished
+  //   { stage: 'decode', at, live }           position reached (seconds) and the words being written
+  //   { stage: 'piece', done, cues }          a piece (≤ 28 s) is finished: its lines, and the time covered
+  // Resolves with every line of the window (those already announced included).
+  async transcribe(audio, offsetSec, language, task, onProgress) {
     const gpu = this.device === 'webgpu';
     const copy = gpu ? audio.slice() : null;    // the buffer is transferred to the worker
+    const got = [];
+    let doneSec = offsetSec;
+    const hook = (p) => {
+      if (p.language) this.lastLanguage = p.language;
+      if (p.stage === 'piece') { doneSec = p.done; for (const c of p.cues) got.push(c); }
+      if (onProgress) onProgress(p);
+    };
+    const redo = async (fromSec) => {           // again on whatever recover() left us with
+      const skip = Math.max(0, Math.min(copy.length, Math.round((fromSec - offsetSec) * SR)));
+      const kept = fromSec > offsetSec ? got.slice() : [];
+      if (skip >= copy.length) return kept;
+      const rest = await this.transcribe(copy.slice(skip), offsetSec + skip / SR, language || this.lastLanguage, task, onProgress);
+      return kept.concat(rest);
+    };
     let res;
     try {
-      res = await this._request({ type: 'transcribe', audio, offset: offsetSec, language: language || null, detect: !language, task: task || 'transcribe' }, [audio.buffer]);
+      res = await this._request({ type: 'transcribe', audio, offset: offsetSec, language: language || null, detect: !language, task: task || 'transcribe' }, [audio.buffer], hook);
     } catch (err) {
       if (!gpu || /^cancelled$/i.test((err && err.message) || '')) throw err;
-      await this.fallbackToCpu(err);
-      return this.transcribe(copy, offsetSec, language, task);
+      await this.recover(err, false);
+      return redo(doneSec);                     // keep the pieces that were already delivered
     }
     if (gpu && res.suspect) {
-      await this.fallbackToCpu('GPU output was only punctuation');
-      return this.transcribe(copy, offsetSec, language, task);
+      await this.recover('GPU output was only punctuation', true);
+      return redo(offsetSec);
     }
-    this.lastLanguage = res.language || null;
+    if (res.language) this.lastLanguage = res.language;
     return res.cues;
   }
   diarize(audio, offsetSec) { return this._request({ type: 'diarize', audio, offset: offsetSec }, [audio.buffer]); }
@@ -1555,21 +1808,28 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
     live: '',
     words: 0,
     startedAt: Date.now(),
-    transcribeStart: null,
-    audioDone: 0,
+    at: 0,                 // audio position reached (seconds), moves while a piece is being decoded
+    total: 0,
+    preview: '',           // words Whisper is writing right now (not yet a finished line)
+    workSec: 0,            // audio seconds put through Whisper in this run …
+    workMs: 0,             // … and the time that took: the basis for speed and time left
     eta: null,
     speed: null,
     warn: '',
+    tip: null,             // { text, action, label } — a way to make a slow job faster
+    switchTo: null,        // accuracy level to continue with after the user asked to switch
     dl: {},                // per-file download progress
     resumeFrom: resume ? (t.processedSec || 0) : 0,
   };
   state.job = job;
+  job.ticker = setInterval(updateProcUI, 1000);   // the elapsed clock keeps ticking even during a long step
   acquireWakeLock();
 
   try {
     await saveTranscript(t);
     if (!existingId) await dbPut('audio', { id: t.id, blob, type: blob.type || 'application/octet-stream' });
   } catch (err) {
+    clearInterval(job.ticker);
     state.job = null;
     releaseWakeLock();
     toast('❌', 'Could not save to local storage: ' + err.message);
@@ -1604,6 +1864,7 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
 
     // 2. Load the models
     setPhase('Loading AI model…', null);
+    engine.onRecoverDownload = dlProgress('AI model');
     const device = await engine.ensureLoaded(opts.modelId, dlProgress('AI model'));
     assertLive();
     state.gpu = device;
@@ -1624,13 +1885,25 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
     }
     assertLive();
 
-    // 3. Transcribe window by window
+    // 3. Transcribe window by window. Inside a window the engine works in
+    //    pieces of up to 28 s and reports each one as it goes, so text and
+    //    progress appear within seconds rather than once per window.
     const total = src.durationSec;
+    job.total = total;
     let lang = t.language === 'auto' ? (t.detectedLanguage || null) : t.language;
     const diarPending = [];
     let pos = (diarOn || !job.resumeFrom) ? 0 : job.resumeFrom;
-    job.transcribeStart = Date.now();
+    job.at = pos;
     job.words = wordCount(t.segments.map(c => c.text).join(' '));
+    let lastSave = 0;
+    const pctAt = (sec) => Math.max(0, Math.min(100, sec / total * 100));
+    const addCues = (cues) => {
+      if (!cues.length) return;
+      const before = t.segments.length;
+      t.segments.push(...cues);
+      for (const c of cues) job.words += wordCount(c.text);
+      if (isCurrentView(t.id)) appendSegRows(t, cues, before);
+    };
     while (pos < total - 0.05) {
       assertLive();
       const remaining = total - pos;
@@ -1649,7 +1922,13 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
       const end = Math.min(total, pos + cut / SR);
       const audio = conditionWindow(chunk.slice(0, cut));
       const skipWhisper = end <= job.resumeFrom + 0.01;
-      setPhase((skipWhisper ? 'Re-analysing speakers ' : 'Transcribing ') + fmtClock(pos) + ' – ' + fmtClock(end) + '  of ' + fmtClock(total), Math.round(pos / total * 100));
+      // A resumed job can land inside a window (progress is saved per piece):
+      // Whisper then gets only the part that is still missing.
+      const from = !skipWhisper && job.resumeFrom > pos + 0.01 ? Math.min(end, job.resumeFrom) : pos;
+      const label = (skipWhisper ? 'Re-analysing speakers' : 'Transcribing');
+      const phaseAt = (sec) => label + '  ' + fmtClock(sec) + '  of ' + fmtClock(total);
+      job.at = Math.max(job.at, from);
+      setPhase(phaseAt(job.at), pctAt(job.at));
       if (!isSilent(audio)) {
         if (diarOn) {
           const p = speakerEngine.diarize(audio.slice(), pos).catch(err => {
@@ -1660,28 +1939,59 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
         }
         if (!skipWhisper) {
           engine.lastLanguage = null;
-          const cues = await engine.transcribe(audio, pos, lang, t.task);
+          const skip = Math.round((from - pos) * SR);
+          const fed = skip > 0 ? audio.slice(skip) : audio;
+          const t0 = Date.now(), at0 = from;
+          let delivered = 0;
+          const measure = () => {
+            const ms = job.workMs + (Date.now() - t0), sec = job.workSec + Math.max(0, job.at - at0);
+            if (ms > 5000 && sec > 3) { job.speed = sec / (ms / 1000); job.eta = (total - job.at) / job.speed; }
+          };
+          const onProgress = (p) => {
+            if (job.cancelled || state.job !== job) return;
+            job.live = ''; job.dl = {};
+            if (p.stage === 'language') {
+              if (p.language) { if (!lang) { lang = p.language; t.detectedLanguage = lang; } }
+              else { job.phase = 'Detecting the language…'; }
+            } else if (p.stage === 'decode') {
+              job.preview = p.live || '';
+              if (p.at > job.at) job.at = Math.min(end, p.at);
+              job.phase = phaseAt(job.at); job.pct = pctAt(job.at);
+            } else if (p.stage === 'piece') {
+              job.preview = '';
+              addCues(p.cues); delivered += p.cues.length;
+              job.at = Math.max(job.at, Math.min(end, p.done));
+              t.processedSec = Math.min(end, p.done);
+              job.phase = phaseAt(job.at); job.pct = pctAt(job.at);
+              // checkpoint, so a stopped or interrupted job resumes from this piece
+              if (Date.now() - lastSave > 5000) { lastSave = Date.now(); saveTranscript(t).catch(() => {}); }
+            }
+            measure();
+            maybeSpeedTip(job, t);
+            updateProcUI();
+          };
+          const cues = await engine.transcribe(fed, from, lang, t.task, onProgress);
           assertLive();
+          state.gpu = engine.device || state.gpu;
           if (!lang && engine.lastLanguage) { lang = engine.lastLanguage; t.detectedLanguage = lang; }
-          if (cues.length) {
-            const before = t.segments.length;
-            t.segments.push(...cues);
-            job.words = wordCount(t.segments.map(c => c.text).join(' '));
-            job.live = cues[cues.length - 1].text;
-            if (isCurrentView(t.id)) appendSegRows(t, cues, before);
-          }
+          job.preview = '';
+          addCues(cues.slice(delivered));      // anything the engine did not announce piece by piece
+          job.at = end;
+          job.workMs += Date.now() - t0; job.workSec += end - at0;
+          if (job.workMs > 3000) { job.speed = job.workSec / (job.workMs / 1000); job.eta = (total - end) / job.speed; }
         }
       }
       assertLive();
       if (!skipWhisper) t.processedSec = end;
-      job.audioDone += end - pos;
+      job.at = end;
       pos = end;
-      const elapsed = (Date.now() - job.transcribeStart) / 1000;
-      if (elapsed > 4 && job.audioDone > 0) { job.speed = job.audioDone / elapsed; job.eta = (total - pos) / job.speed; }
+      lastSave = Date.now();
       await saveTranscript(t);
-      setPhase(job.phase, Math.round(pos / total * 100));
+      maybeSpeedTip(job, t);
+      setPhase(phaseAt(end), pctAt(end));
     }
     src.close(); src = null;
+    job.preview = '';
 
     // 4. Speakers
     if (diarOn) {
@@ -1703,6 +2013,7 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
     t.status = 'ready';
     t.error = null;
     await saveTranscript(t);
+    clearInterval(job.ticker);
     state.job = null;
     releaseWakeLock();
     renderSidebar();
@@ -1713,9 +2024,13 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
   } catch (err) {
     if (src) { try { src.close(); } catch (e) {} }
     const cancelled = job.cancelled || /^cancelled$/i.test((err && err.message) || '');
+    clearInterval(job.ticker);
     if (cancelled) {
       engine.reset(); speakerEngine.reset();
-      if (t.segments.length) {
+      if (job.switchTo) {
+        t.status = t.segments.length ? 'ready' : 'error';
+        t.error = t.segments.length ? null : 'Restarting with different settings…';
+      } else if (t.segments.length) {
         t.status = 'ready';
         toast('⏹', 'Stopped — the partial transcript was saved. You can resume it later.');
       } else {
@@ -1731,10 +2046,51 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
     await saveTranscript(t).catch(() => {});
     state.job = null;
     releaseWakeLock();
+    if (job.switchTo) {
+      // the user chose a faster set-up mid-job: carry on from the last saved piece
+      const sw = job.switchTo;
+      if (sw.quality) state.settings.quality = sw.quality;
+      if (sw.useGpu) state.settings.useGpu = true;
+      dbPut('settings', { key: 'app', value: state.settings }).catch(() => {});
+      retryTranscription(t.id, canResume(t));
+      return;
+    }
     renderSidebar();
     if (isCurrentView(t.id)) render();
   }
   processQueue();
+}
+
+// Tells the user when a job is going to take long and what would make it
+// faster. Shown in the progress panel with a one-click action.
+const FASTER = { large: 'turbo', turbo: 'small', small: 'base' };
+function maybeSpeedTip(job, t) {
+  if (job.tip || job.tipChecked) return;
+  if (state.gpu === 'wasm' && state.settings.useGpu === false && state.gpuAvailable) {
+    job.tipChecked = true;
+    job.tip = { text: 'GPU acceleration is switched off in Settings, so this is running on the CPU. Your graphics card would be several times faster.', label: '⚡ Use the GPU and continue', sw: { useGpu: true } };
+    return;
+  }
+  if (job.workMs < 25000 || !job.speed || job.eta == null) return;   // wait for a fair measurement
+  job.tipChecked = true;
+  if (state.gpu !== 'wasm' || job.eta < 15 * 60) return;
+  const next = FASTER[t.quality];
+  const why = !state.gpuAvailable ? 'This browser has no usable GPU (WebGPU), so the job runs on the CPU'
+            : engine.cpuOnly ? 'The graphics card failed with this model, so the job runs on the CPU'
+            : 'The job runs on the CPU';
+  job.tip = {
+    text: why + ' at about ' + job.speed.toFixed(1) + '× real time — roughly ' + fmtEta(job.eta).replace(/^about /, '') + ' to go.' +
+      (next ? ' The “' + MODELS[next].label.split(' — ')[0] + '” level is 2–3× quicker (a little less accurate); what is already transcribed is kept.' : '') +
+      (!state.gpuAvailable ? ' Chrome or Edge on a computer with a graphics card is usually many times faster.' : ''),
+    label: next ? '⏩ Switch to “' + MODELS[next].label.split(' — ')[0] + '” and continue' : '',
+    sw: next ? { quality: next } : null,
+  };
+}
+function switchJob() {
+  const job = state.job;
+  if (!job || !job.tip || !job.tip.sw) return;
+  job.switchTo = job.tip.sw;
+  cancelJob();
 }
 
 function cancelJob() {
@@ -1914,7 +2270,7 @@ async function maybeLiveCaption() {
   L.busy = true;
   try {
     const modelId = activeModelId(state.settings.quality);
-    if (engine.loadedKey !== 'whisper|' + modelId + '|' + (state.settings.modelHost || '').trim()) {
+    if (!engine.isLoaded(modelId)) {
       L.status = 'Loading caption model…'; renderLiveCaption();
       await engine.ensureLoaded(modelId, (d) => { L.status = 'Downloading caption model' + (d.total ? ' ' + Math.round(d.loaded / d.total * 100) + '%' : '') + '…'; renderLiveCaption(); });
       L.status = '';
@@ -2102,6 +2458,7 @@ async function loadJsPdf() {
     try {
       await new Promise((res, rej) => {
         const s = document.createElement('script');
+        s.crossOrigin = 'anonymous';
         s.src = url; s.onload = res; s.onerror = () => rej(new Error('cdn'));
         document.head.appendChild(s);
       });
@@ -2303,6 +2660,12 @@ function statusIcon(t) {
   return t.sourceName ? '📄' : '🎙️';
 }
 
+function procSubLabel(t) {
+  const job = state.job;
+  if (!job || job.tid !== t.id) return 'Transcribing…';
+  if (!job.total || job.pct == null || !/^(Transcribing|Re-analysing)/.test(job.phase)) return job.phase.replace(/\s*\(one time, cached\)/, '');
+  return 'Transcribing… ' + fmtPct(job) + (job.eta > 0 ? ' · ' + fmtEta(job.eta).replace(/^about /, '') + ' left' : '');
+}
 function renderSidebar() {
   const q = state.libFilter.toLowerCase();
   const items = state.transcripts.filter(t =>
@@ -2318,13 +2681,13 @@ function renderSidebar() {
   }
   list.innerHTML = items.map(t => {
     const active = isCurrentView(t.id) ? ' active' : '';
-    const sub = t.status === 'processing' ? 'Transcribing…'
+    const sub = t.status === 'processing' ? procSubLabel(t)
               : t.status === 'error' ? (canResume(t) ? 'Paused at ' + fmtClock(t.processedSec) + ' — open to resume' : 'Failed — open to retry')
               : fmtDate(t.createdAt) + ' · ' + fmtDur(t.durationSec) + ' · ' + wordCount(transcriptFullText(t, false, false)) + ' w' + (t.speakerCount ? ' · ' + t.speakerCount + ' spk' : '');
     return '<div class="lib-item' + active + '" onclick="App.go(\'t/' + t.id + '\')">' +
       '<div class="lib-ic">' + statusIcon(t) + '</div>' +
       '<div class="lib-meta"><div class="lib-title">' + escapeHtml(t.title) + '</div>' +
-      '<div class="lib-sub">' + escapeHtml(sub) + '</div></div></div>';
+      '<div class="lib-sub"' + (t.status === 'processing' ? ' id="lib-sub-proc"' : '') + '>' + escapeHtml(sub) + '</div></div></div>';
   }).join('');
 }
 
@@ -2448,6 +2811,7 @@ function renderTranscript(id) {
         '<div class="pbar" id="proc-bar"><div id="proc-fill"></div></div>' +
         '<div class="proc-live" id="proc-live"></div>' +
         '<div class="proc-warn" id="proc-warn"></div>' +
+        '<div class="proc-tip" id="proc-tip"></div>' +
         '<div class="proc-foot"><span class="proc-stats" id="proc-stats"></span>' +
         '<button class="btn btn-sm btn-danger" onclick="App.cancelJob()">⏹ Stop transcription</button></div>' +
       '</div>';
@@ -2573,8 +2937,33 @@ function appendSegRows(t, cues, fromIndex) {
   if (!wrap) return;
   const empty = wrap.querySelector('.lib-empty');
   if (empty) empty.remove();
+  const live = $('#seg-live');
+  if (live) live.remove();
+  const stick = nearBottom();
   const html = cues.map((c, k) => segRowHtml(t, c, fromIndex + k)).join('');
   wrap.insertAdjacentHTML('beforeend', html);
+  if (stick) scrollToEnd();
+}
+// While a job runs the view follows new text, unless the user has scrolled up to read.
+function nearBottom() { const m = $('#main'); return !!m && m.scrollHeight - m.scrollTop - m.clientHeight < 160; }
+function scrollToEnd() { const m = $('#main'); if (m) m.scrollTop = m.scrollHeight; }
+// The words Whisper is writing right now, shown as a provisional last line.
+function renderPreview(job) {
+  const wrap = $('#seg-wrap');
+  if (!wrap) return;
+  let row = $('#seg-live');
+  const text = job && job.preview ? job.preview.trim() : '';
+  if (!text) { if (row) row.remove(); return; }
+  const stick = nearBottom();
+  if (!row) {
+    const empty = wrap.querySelector('.lib-empty');
+    if (empty) empty.remove();
+    wrap.insertAdjacentHTML('beforeend', '<div class="seg seg-live" id="seg-live"><span class="seg-t"></span><div class="seg-body"><div class="seg-live-x"></div></div></div>');
+    row = $('#seg-live');
+  }
+  row.querySelector('.seg-t').textContent = fmtClock(job.at);
+  row.querySelector('.seg-live-x').textContent = text;
+  if (stick) scrollToEnd();
 }
 
 async function attachPlayer(t) {
@@ -2619,24 +3008,49 @@ async function attachPlayer(t) {
   } catch (e) {}
 }
 
+function fmtPct(job) {
+  // long recordings move slowly in whole percents, so show tenths
+  return (job.total > 20 * 60 && job.pct < 100 ? job.pct.toFixed(1) : String(Math.round(job.pct))) + '%';
+}
+function fmtElapsed(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : String(m)) + ':' + String(x).padStart(2, '0');
+}
+function deviceLabel() {
+  if (!state.gpu) return '';
+  if (state.gpu === 'webgpu') return 'GPU';
+  return 'CPU' + (engine.threads > 1 ? ' × ' + engine.threads + ' threads' : '');
+}
 function updateProcUI() {
   const job = state.job;
-  if (!job || !isCurrentView(job.tid)) { renderSidebarThrottled(); return; }
-  const phase = $('#proc-phase'), pct = $('#proc-pct'), fill = $('#proc-fill'), bar = $('#proc-bar'), live = $('#proc-live'), stats = $('#proc-stats'), warn = $('#proc-warn');
+  if (!job) return;
+  const sub = $('#lib-sub-proc');
+  if (sub) { const t = getT(job.tid); if (t) sub.textContent = procSubLabel(t); }
+  if (!isCurrentView(job.tid)) { renderSidebarThrottled(); return; }
+  const phase = $('#proc-phase'), pct = $('#proc-pct'), fill = $('#proc-fill'), bar = $('#proc-bar'), live = $('#proc-live'), stats = $('#proc-stats'), warn = $('#proc-warn'), tip = $('#proc-tip');
   if (!phase) return;
   phase.textContent = job.phase;
-  if (job.pct == null) { bar.classList.add('indet'); pct.textContent = ''; }
-  else { bar.classList.remove('indet'); fill.style.width = job.pct + '%'; pct.textContent = job.pct + '%'; }
+  if (job.pct == null) { bar.classList.add('indet'); bar.classList.remove('busy'); pct.textContent = ''; }
+  else { bar.classList.remove('indet'); bar.classList.add('busy'); fill.style.width = job.pct + '%'; pct.textContent = fmtPct(job); }
   live.textContent = job.live || '';
   if (warn) { warn.textContent = job.warn || ''; warn.style.display = job.warn ? '' : 'none'; }
-  const mins = Math.round((Date.now() - job.startedAt) / 6000) / 10;
+  if (tip) {
+    const key = job.tip ? job.tip.text : '';
+    if (tip.dataset.key !== key) {
+      tip.dataset.key = key;
+      tip.innerHTML = job.tip ? '⏱ ' + escapeHtml(job.tip.text) + (job.tip.label ? '<br><button class="btn btn-sm btn-primary" onclick="App.switchJob()">' + escapeHtml(job.tip.label) + '</button>' : '') : '';
+      tip.style.display = job.tip ? 'block' : 'none';
+    }
+  }
   const bits = [];
   if (job.words) bits.push(job.words.toLocaleString() + ' words');
-  bits.push(mins + ' min elapsed');
-  if (job.speed) bits.push(job.speed.toFixed(1) + '× realtime');
+  bits.push(fmtElapsed(Date.now() - job.startedAt) + ' elapsed');
+  if (job.speed) bits.push((job.speed >= 10 ? Math.round(job.speed) : job.speed.toFixed(1)) + '× real time');
   if (job.eta != null && job.eta > 0) bits.push(fmtEta(job.eta) + ' left');
-  if (state.gpu) bits.push(state.gpu === 'webgpu' ? 'GPU' : 'CPU');
+  const dev = deviceLabel();
+  if (dev) bits.push(dev);
   stats.textContent = bits.join(' · ');
+  renderPreview(job);
 }
 const renderSidebarThrottled = debounce(renderSidebar, 800);
 
@@ -2719,6 +3133,14 @@ function promptDialog(title, label, value, okLabel) {
   });
 }
 
+// One line that says what transcription will run on, and why.
+function speedStatus() {
+  const cpu = (n) => 'the CPU' + (n > 1 ? ' with ' + n + ' threads' : ' (single core)');
+  if (state.settings.useGpu === false) return 'Speed: GPU acceleration is turned off (Advanced), so transcription uses ' + cpu(cpuThreads('whisper')) + '.' + (state.gpuAvailable ? ' Turn it on for a large speed-up.' : '');
+  if (engine.cpuOnly) return 'Speed: ' + (engine.cpuReason || 'the graphics card failed this session, so the CPU is being used.') + ' Reload the page to try the GPU again.';
+  if (state.gpuAvailable) return 'Speed: your graphics card (WebGPU) is used for transcription.';
+  return 'Speed: this browser offers no WebGPU, so transcription uses ' + cpu(cpuThreads('whisper')) + '. Chrome or Edge with hardware acceleration enabled is usually many times faster on a computer with a graphics card.';
+}
 async function openSettings() {
   const s = state.settings;
   let usage = '';
@@ -2732,7 +3154,8 @@ async function openSettings() {
     '<div class="modal-b">' +
       '<div class="row field"><label>Default accuracy</label><select onchange="App.setOpt(\'quality\', this.value)">' + qualityOptions(s.quality) + '</select>' +
       '<div class="hint">Higher accuracy models are larger and slower. Each model downloads once and is cached by your browser.' +
-      (state.gpu === 'wasm' ? ' Your browser has no WebGPU, so “Maximum” and “Ultimate” will be slow — “Balanced” is recommended.' : '') + '</div></div>' +
+      (state.gpu === 'wasm' ? ' Transcription runs on the CPU here, so “Maximum” and “Ultimate” will be slow — “Balanced” or “Fast” is recommended.' : '') + '</div>' +
+      '<div class="hint">' + escapeHtml(speedStatus()) + '</div></div>' +
       '<div class="row field"><label>Default language</label><select onchange="App.setOpt(\'language\', this.value)">' + langOptions(s.language) + '</select></div>' +
       '<div class="row field"><label>Speakers</label><select onchange="App.setSpeakerOpt(this.value)">' + speakerOptions(s) + '</select>' +
       '<div class="hint">Speaker identification (pyannote + WeSpeaker, on-device) labels who said what. Set the number of speakers when you know it for the most accurate result.</div></div>' +
@@ -2747,7 +3170,9 @@ async function openSettings() {
           '<input class="txt-input" type="text" placeholder="https://huggingface.co/  (default)" value="' + escapeHtml(s.modelHost || '') + '" onchange="App.setOpt(\'modelHost\', this.value.trim())">' +
           '<div class="hint">For networks that block huggingface.co: point this at a mirror or your own server that serves the same paths.</div></div>' +
         '<div class="row field"><label class="chk"><input type="checkbox" ' + (s.useGpu !== false ? 'checked' : '') + ' onchange="App.setOpt(\'useGpu\', this.checked)"> Use GPU acceleration (WebGPU) when available</label>' +
-          '<div class="hint">Turn this off if transcripts come back empty or garbled on this computer — everything then runs on the CPU, which is slower but works everywhere.' + (engine.cpuOnly ? ' The GPU reported an error this session, so the CPU is being used.' : '') + '</div></div>' +
+          '<div class="hint">A graphics card is usually many times faster than the CPU. If it returns unusable text the app tries other weight precisions and then the CPU by itself, so this rarely needs turning off.' + (engine.cpuOnly ? ' ' + escapeHtml(engine.cpuReason || 'The GPU reported an error this session, so the CPU is being used.') : '') + '</div></div>' +
+        '<div class="row field"><label class="chk"><input type="checkbox" ' + (s.multiThread !== false ? 'checked' : '') + ' onchange="App.setOpt(\'multiThread\', this.checked)"> Use several CPU cores when running on the CPU</label>' +
+          '<div class="hint">' + (self.crossOriginIsolated ? 'Active: CPU transcription uses ' + cpuThreads('whisper') + ' thread' + (cpuThreads('whisper') === 1 ? '' : 's') + ' on this computer.' : 'Not available in this window — it needs the app to be opened over http(s) (not as a local file) in a browser with service workers; reload once after the first visit.') + '</div></div>' +
         '<div class="row" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">' +
           '<button class="btn btn-sm" id="preload-btn" onclick="App.preloadModels()">⬇ Download models now</button>' +
           '<button class="btn btn-sm" onclick="App.exportAll()">🗜 Export all transcripts (.zip)</button>' +
@@ -2832,7 +3257,9 @@ const App = {
   startRec() { startRecording(); },
   pauseRec() { pauseRecording(); },
   stopRec(discard) { stopRecording(discard); },
+  switchJob() { switchJob(); },
   cancelJob() { cancelJob(); },
+  switchJob() { switchJob(); },
   retry(id) { retryTranscription(id, false); },
   resume(id) { retryTranscription(id, true); },
   seek(sec) {
@@ -2985,8 +3412,9 @@ const App = {
   },
 };
 window.App = App;
+window.__vsBusy = () => !!(state.job || state.queue.length || rec.active);
 // Internals handle for automated tests and console debugging.
-window.__vs = { state, engine, speakerEngine, openAudioSource, openWav, openMp3, openFullDecode, resampleTo16k, conditionWindow, isSilent, speechLevel, quietestCut, assignSpeakers, toSrt, toVtt, toCsv, toJsonExport, makeDocx, transcriptFullText, getT, startTranscription, splitTranscriptText, zipStore, saveTranscript, newTranscript };
+window.__vs = { state, engine, speakerEngine, CDN_SOURCES, cpuThreads, maybeSpeedTip, updateProcUI, openAudioSource, openWav, openMp3, openFullDecode, resampleTo16k, conditionWindow, isSilent, speechLevel, quietestCut, assignSpeakers, toSrt, toVtt, toCsv, toJsonExport, makeDocx, transcriptFullText, getT, startTranscription, splitTranscriptText, zipStore, saveTranscript, newTranscript };
 
 // Keyboard shortcuts for transcript editing
 document.addEventListener('keydown', (e) => {
@@ -3045,8 +3473,9 @@ $('#file-input').addEventListener('change', function() { enqueueFiles(this.files
     toast('❌', 'Local storage is unavailable (' + err.message + '). Transcripts will not be saved between visits.');
   }
   try {
-    state.gpu = (navigator.gpu && await navigator.gpu.requestAdapter()) ? 'webgpu' : 'wasm';
-  } catch (e) { state.gpu = 'wasm'; }
+    state.gpuAvailable = !!(navigator.gpu && await navigator.gpu.requestAdapter());
+  } catch (e) { state.gpuAvailable = false; }
+  state.gpu = state.gpuAvailable && state.settings.useGpu !== false ? 'webgpu' : 'wasm';
   window.addEventListener('hashchange', render);
   render();
   updateStorageInfo();

@@ -24,26 +24,39 @@ your computer.
   without your microphone) for Zoom, Meet, Teams and webinars.
 - **Live captions while you record** — see a running preview of what is being
   said; the full-accuracy pass runs when you stop.
+- **You can see it working** — words appear in the transcript as Whisper writes
+  them, the progress bar and position move every few seconds (not once per
+  two-minute window), and the panel shows speed, time left and whether the GPU or
+  how many CPU threads are in use. A slow job says why it is slow and offers a
+  one-click switch to a faster set-up that keeps what is already transcribed.
 - **Resumable** — stop or lose a job hours in and pick it up where it left off.
-  Progress is checkpointed after every window, interrupted sessions are detected
-  on reload, and the screen is kept awake while a job runs.
+  Progress is checkpointed after every piece (at most 28 s of audio), interrupted
+  sessions are detected on reload, and the screen is kept awake while a job runs.
 - **Accurate AI engine** — Whisper (Tiny → Large-v3) via
   [transformers.js](https://github.com/huggingface/transformers.js), with:
-  - WebGPU acceleration (automatic). If the GPU fails to load the model, errors
-    mid-job, or returns garbage, the app switches to the CPU and redoes that part;
+  - WebGPU acceleration (automatic) — usually many times faster than the CPU. If the
+    GPU returns garbage the app tries the other weight precisions on the GPU
+    before falling back to the CPU, and if it errors mid-job the CPU carries on
+    from the piece where the GPU stopped;
     Settings → Advanced → *Use GPU acceleration* turns the GPU off entirely
+  - multi-core CPU: when there is no usable GPU, Whisper runs on several CPU
+    threads (2–3× faster than one). This needs a "cross-origin isolated" page,
+    which the bundled `sw.js` service worker provides on any static host
   - two Web Workers: Whisper and speaker analysis run in parallel, the UI never freezes
   - audio conditioning: band-limited 16 kHz resampling, 80 Hz high-pass, level normalisation that
     boosts quiet or distant recordings by up to +36 dB
-  - silence-aware windowing so long recordings are cut between words
-  - full-precision weights where it matters (fp16 on GPUs that support it, fp32
-    encoder on the CPU) — heavy 4-bit/8-bit quantisation garbles words
+  - silence-aware windowing: long recordings are cut at pauses into pieces that
+    fit one Whisper pass, with no overlap, so no audio is transcribed twice
+  - full-precision weights where it matters (fp32 decoder on the GPU, fp32
+    encoder on the CPU) — heavy 4-bit/8-bit quantisation garbles words, and the
+    half-precision GPU decoder is avoided because it writes "!!!!" on many cards
   - repetition-loop collapsing plus hallucination/boilerplate filtering
   - any ONNX Whisper model from the Hugging Face Hub (English-only, distilled or
     domain fine-tuned variants) via Settings → Advanced, and a configurable model
     mirror for locked-down networks
 - **99 languages** with real auto-detection (Whisper's own language ID on the
-  up to three of the loudest 30 s stretches; the detected language is shown on the transcript), plus "translate to English" mode.
+  loudest 30 s stretch, and on up to two more when it is not sure; the detected
+  language is shown on the transcript), plus "translate to English" mode.
 - **Transcript workspace** — timestamped segments, click a timestamp to jump the
   audio player, follow-along highlighting, playback speed, keyboard shortcuts
   (Ctrl+Enter play/pause, Ctrl+Shift+←/→ seek, Ctrl+Shift+↑ play from the line
@@ -60,12 +73,18 @@ your computer.
   request are processed part by part and merged. Bring your own
   [Anthropic API key](https://console.anthropic.com/); it is stored only in your
   browser and used only when you run an action.
+- **Works offline** — after one run (or Settings → Advanced → *Download models
+  now*) the page, the AI engine and the models are all stored by the browser, so
+  the app starts and transcribes with no network at all.
 - **Resilient** — cancellable jobs, retry/resume from stored audio, live ETA,
   CDN fallbacks, friendly error messages, mobile layout.
 
 ## Getting started
 
-The whole app is a single `index.html` — there is no build step.
+The whole app is a single `index.html` plus a small optional service worker,
+`sw.js` — there is no build step. Keep `sw.js` next to `index.html`: it is what
+enables multi-core CPU transcription and offline use (see *Speed* below). Without
+it the app still works, single-threaded.
 
 ### Option 1: GitHub Pages (recommended)
 
@@ -88,7 +107,31 @@ Netlify, Vercel, Cloudflare Pages, S3 — anything that serves static files work
 
 Double-clicking `index.html` works in Chrome/Edge for most features. Serving it
 over HTTP(S) is more reliable (microphone, tab capture and workers behave best
-in a secure context).
+in a secure context) and **faster when there is no GPU**: browsers do not run
+service workers for local files, so CPU transcription stays on one core.
+
+## Speed
+
+How long a job takes depends almost entirely on what runs the model:
+
+| Runs on | When | Speed, *Balanced* model |
+|---|---|---|
+| **GPU (WebGPU)** | Chrome / Edge 121+ with a graphics card and hardware acceleration on | fastest by far — usually many times real time, depending on the card |
+| **CPU, several threads** | no usable GPU, page served over http(s) with `sw.js` | about 1.5–2× real time on a 4-core machine (measured: 1.8× with 3 threads) |
+| **CPU, one thread** | opened as a local file, or `sw.js` missing | about 0.9× real time on the same machine |
+
+The progress panel always shows which one is in use (`GPU`, `CPU × 3 threads`,
+`CPU`), and Settings shows the reason. If a job is on the CPU:
+
+- Check `chrome://gpu` shows *WebGPU: Hardware accelerated*, and that *Use
+  graphics acceleration when available* is on in the browser's settings.
+- Settings → Advanced → *Use GPU acceleration* must be ticked.
+- Otherwise pick a smaller model: on the CPU, *Fast* is about 2.5× quicker than
+  *Balanced*, and *Fastest* about 3.5×. The app offers this itself, mid-job,
+  when it measures that a recording would take long.
+
+Running offline does not change the speed — transcription never uses the
+network — it only removes the start-up downloads.
 
 ## Taking on big jobs
 
@@ -100,7 +143,7 @@ in a secure context).
 | An online call happening right now | Record → Source → *Microphone + tab/system audio*, pick the meeting tab and tick *Share audio*. Live captions show what is being said as it happens. |
 | Maximum accuracy | Choose *Maximum (Large-v3 Turbo)*, or *Ultimate (Large-v3)* on a machine with a strong GPU. On CPU-only machines *Balanced* is the sweet spot. |
 | A specialised domain or dialect | Settings → Advanced → paste any Hugging Face repo that ships ONNX Whisper weights (e.g. an English-only or fine-tuned model) and pick *Custom model* as the accuracy. |
-| Offline use | Settings → Advanced → *Download models now* while online; everything is cached by the browser afterwards. |
+| Offline use | Settings → Advanced → *Download models now* while online; the page, the engine and the models are stored by the browser afterwards, and the app then starts with no network. |
 | A network that blocks huggingface.co | Settings → Advanced → point *Model host* at a mirror or your own server exposing the same paths. |
 
 ## How the engine works
@@ -114,11 +157,14 @@ in a secure context).
    a band-limited windowed-sinc filter, high-passed at 80 Hz and level-normalised.
    Only windows with no sound at all (below about −66 dBFS) are skipped, so quiet
    meeting-room recordings are still transcribed.
-3. Each window goes to two workers in parallel: **Whisper** (30 s chunks with 5 s
-   overlap, timestamps, repetition loops collapsed after decoding) on the GPU when WebGPU is
-   available, and **pyannote segmentation** (10 s chunks) on the CPU, which finds
-   who is speaking when; a **WeSpeaker** embedding is computed for every local
-   speaker.
+3. Each window goes to two workers in parallel: **Whisper** on the GPU when
+   WebGPU is available (otherwise on several CPU threads), and **pyannote
+   segmentation** (10 s chunks) on the CPU, which finds who is speaking when; a
+   **WeSpeaker** embedding is computed for every local speaker. The Whisper
+   worker cuts the window at its longest pauses into pieces of at most 28 s —
+   one model pass each, no overlap — and reports every piece as soon as it is
+   done, streaming the words and timestamps while they are being decoded.
+   Repetition loops are collapsed after decoding.
 4. After the last window, embeddings are clustered (weighted average-linkage,
    cosine distance) into global speakers — optionally capped at the number you
    chose — and each transcript line is labelled with the speaker who talked most
@@ -127,8 +173,9 @@ in a secure context).
    "thanks for watching" boilerplate) and streamed into the transcript view live;
    progress, speed and ETA are shown and checkpointed for resume.
 
-Model files download once from the Hugging Face Hub (~50 MB Tiny to ~1.6 GB
-Large-v3, plus ~35 MB for the speaker models) and are cached by the browser.
+Model files download once from the Hugging Face Hub (~150 MB for Tiny, ~300 MB
+Base, 0.5–1 GB Small, 1–2 GB Large-v3 Turbo, plus ~35 MB for the speaker models)
+and are cached by the browser. The GPU builds are the larger ones.
 
 ## Browser support
 
@@ -138,8 +185,8 @@ Large-v3, plus ~35 MB for the speaker models) and are cached by the browser.
 | Firefox 141+ | ✅ | ✅ WebGPU (Windows; other platforms use CPU) | ❌ (microphone only) |
 | Safari 17+ | ✅ | CPU (WASM) | ❌ (microphone only) |
 
-Speaker identification always runs on the CPU and adds roughly 10–20 % to the
-processing time. The "Ultimate" model needs WebGPU and several GB of free RAM.
+Speaker identification always runs on the CPU, in its own worker alongside
+Whisper. The "Ultimate" model needs WebGPU and several GB of free RAM.
 
 ## Privacy
 
@@ -155,7 +202,10 @@ processing time. The "Ultimate" model needs WebGPU and several GB of free RAM.
 
 Everything lives in `index.html`: styles, markup, the app code, and the Web
 Worker source for the engines (in a `<script type="text/plain" id="engine-src">`
-block). Edit and refresh — no toolchain required.
+block). Edit and refresh — no toolchain required. `sw.js` is the service worker:
+it adds the `Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` headers
+to the page (WASM threads need them, and static hosts such as GitHub Pages cannot
+send them) and keeps the page and the version-pinned CDN files for offline use.
 
 The app exposes its internals on `window.__vs` for automated tests and console
 debugging (audio sources, resampler, speaker assignment, exporters). The engine
@@ -163,7 +213,11 @@ workers can be swapped for mocks by replacing methods on `__vs.engine` and
 `__vs.speakerEngine`, which is how the headless browser suite exercises the whole
 pipeline (chunked decoders with sample-accurate timing checks, windowing, cancel
 and resume, speaker labelling, exports, live captions, and the AI assistant's
-streaming and chunking) without downloading model weights.
+streaming and chunking) without downloading model weights. The engine suites go
+one level deeper: they run the real worker code against
+`tests/mock-transformers.js`, a stand-in for the AI library, to check piece
+cutting, streamed progress, per-piece resume, the GPU precision/CPU fallbacks and
+the service worker (isolation, offline start).
 
 ### Running the tests
 
