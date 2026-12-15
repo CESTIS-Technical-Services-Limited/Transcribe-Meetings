@@ -332,6 +332,8 @@ async function loadTransformers(urls) {
       if (wasmCfg && typeof wasmCfg.wasmPaths === 'string' && url.indexOf('unpkg.com') !== -1) {
         wasmCfg.wasmPaths = wasmCfg.wasmPaths.replace('https://cdn.jsdelivr.net/npm/', 'https://unpkg.com/');
       }
+      // Model files go through our own store (below) instead of the library's cache.
+      if (m.env && modelStore.usable()) { m.env.useBrowserCache = false; m.env.useCustomCache = true; m.env.customCache = modelStore; }
       mod = m; return m;
     } catch (err) { lastErr = err; }
   }
@@ -355,9 +357,162 @@ function applyThreads(m, n) {
 }
 function progressRelay(tag) {
   return function (p) {
-    if (p && p.status === 'progress') self.postMessage({ type: 'download', tag: tag, file: p.file || '', loaded: p.loaded || 0, total: p.total || 0 });
+    // Files that come out of the model store are being read from this
+    // device, not downloaded — the store reports real downloads itself.
+    if (p && p.status === 'progress' && !modelStore.served.has(p.file || ''))
+      self.postMessage({ type: 'download', tag: tag, file: p.file || '', loaded: p.loaded || 0, total: p.total || 0 });
   };
 }
+
+/* ── Model store ─────────────────────────────────────────────────
+   The AI library downloads each model file in one request, keeps it
+   in memory, and saves it only when all of it has arrived — so a
+   dropped connection, a closed tab or a failed save of a 600 MB file
+   means the whole download starts again. This store replaces that:
+   a file is written to the browser's Cache Storage in pieces while it
+   downloads, an interrupted download continues from the last piece
+   (HTTP Range) even after the page was closed, a stalled connection
+   is dropped and retried, and a finished file is never fetched again. */
+const modelStore = {
+  NAME: 'voicescript-models-v1',
+  PART: 8 << 20,            // bytes kept in memory before a piece is written
+  stallMs: 45000,           // no data for this long = dead connection
+  retryMs: 1000,
+  served: new Set(),        // file labels answered from the store in this session
+  usable() { return typeof caches !== 'undefined' && typeof fetch === 'function' && typeof Response !== 'undefined'; },
+  label(url) { const m = /\/resolve\/[^/]+\/(.+)$/.exec(url.split('?')[0]); return m ? m[1] : url.split('/').pop(); },
+  key(url, what) { return url + (url.indexOf('?') === -1 ? '?' : '&') + 'vs-' + what; },
+  tell(url, loaded, total, note) { self.postMessage({ type: 'download', tag: 'store', file: this.label(url), loaded: loaded, total: total || 0, note: note || '' }); },
+  async meta(c, url) { try { const r = await c.match(this.key(url, 'meta')); return r ? await r.json() : null; } catch (e) { return null; } },
+  saveMeta(c, url, m) { m.t = Date.now(); return c.put(this.key(url, 'meta'), new Response(JSON.stringify(m), { headers: { 'Content-Type': 'application/json' } })); },
+  async drop(c, url, m) {
+    for (let i = 0; i < ((m && m.parts) || 0); i++) await c.delete(this.key(url, 'part=' + i)).catch(() => {});
+    await c.delete(this.key(url, 'meta')).catch(() => {});
+  },
+  async assemble(c, url, m) {
+    const blobs = [];
+    for (let i = 0; i < m.parts; i++) {
+      const r = await c.match(this.key(url, 'part=' + i));
+      if (!r) return null;                                  // the browser evicted a piece
+      blobs.push(await r.blob());
+    }
+    const blob = new Blob(blobs);
+    if (blob.size !== m.have || (m.size && blob.size !== m.size)) return null;
+    return new Response(blob, { status: 200, headers: { 'Content-Length': String(blob.size), 'Content-Type': 'application/octet-stream' } });
+  },
+  // Cache-API face used by the library. A miss on a remote file is
+  // answered by downloading it here, resumably.
+  async match(url) {
+    if (typeof url !== 'string' || !/^https?:\/\//.test(url)) return undefined;
+    const c = await caches.open(this.NAME);
+    let m = await this.meta(c, url);
+    if (m && m.complete) {
+      const r = await this.assemble(c, url, m);
+      if (r) { this.served.add(this.label(url)); return r; }
+      await this.drop(c, url, m); m = null;
+    }
+    // saved whole by an earlier version of the app
+    try { const old = await (await caches.open('transformers-cache')).match(url); if (old) { this.served.add(this.label(url)); return old; } } catch (e) {}
+    const run = () => this.download(c, url, m);
+    const locks = typeof navigator !== 'undefined' && navigator.locks;      // two tabs must not write the same file
+    try {
+      m = locks && locks.request ? await locks.request('vs-model:' + url, async () => { m = await this.meta(c, url); return m && m.complete ? m : run(); }) : await run();
+    } catch (err) {
+      if (err && err.storeFailed) { self.postMessage({ type: 'download', tag: 'store', file: this.label(url), loaded: 0, total: 0, warn: 'storage' }); return undefined; }
+      throw err;
+    }
+    if (!m) return undefined;                               // not on the server: the library reports it
+    const r = await this.assemble(c, url, m);
+    if (r) this.served.add(this.label(url));
+    return r || undefined;
+  },
+  // The library hands over a file it fetched itself (only when match() gave up).
+  async put(url, response) {
+    try {
+      const c = await caches.open(this.NAME), blob = await response.blob();
+      await this.drop(c, url, await this.meta(c, url));
+      let parts = 0;
+      for (let o = 0; o < blob.size; o += this.PART) await c.put(this.key(url, 'part=' + parts++), new Response(blob.slice(o, o + this.PART)));
+      await this.saveMeta(c, url, { size: blob.size, have: blob.size, parts: parts, etag: '', complete: true });
+    } catch (err) { self.postMessage({ type: 'download', tag: 'store', file: this.label(url), loaded: 0, total: 0, warn: 'storage' }); }
+  },
+  async download(c, url, m) {
+    let st = m && !m.complete && m.have > 0 && m.size > 0 ? { size: m.size || 0, have: m.have, parts: m.parts, etag: m.etag || '' } : { size: 0, have: 0, parts: 0, etag: '' };
+    if (m && !st.have) await this.drop(c, url, m);
+    let fails = 0, lastTell = 0;
+    const store = async (fn) => { try { return await fn(); } catch (e) { const err = new Error('Could not save the model to this browser\'s storage: ' + ((e && e.message) || e)); err.storeFailed = true; throw err; } };
+    for (;;) {
+      const ac = new AbortController();
+      let timer = null, buf = [], bufLen = 0, gained = false;
+      const arm = () => { clearTimeout(timer); timer = setTimeout(() => ac.abort(), this.stallMs); };
+      const flush = async () => {                           // write what is in memory as the next piece
+        if (!bufLen) return;
+        const blob = new Blob(buf); buf = []; bufLen = 0;
+        await store(() => c.put(this.key(url, 'part=' + st.parts), new Response(blob)));
+        st.parts++; st.have += blob.size;
+        await store(() => this.saveMeta(c, url, { size: st.size, have: st.have, parts: st.parts, etag: st.etag, complete: false }));
+      };
+      const resumedFrom = st.have;
+      try {
+        arm();
+        const res = await fetch(url, st.have ? { headers: { Range: 'bytes=' + st.have + '-' }, signal: ac.signal } : { signal: ac.signal });
+        const etag = res.headers.get('etag') || '';
+        let restart = false;
+        if (st.have) {
+          const cr = /bytes (\d+)-/.exec(res.headers.get('content-range') || '');
+          // the server ignored the range, or the file changed since the first part: start again
+          if (res.status !== 206 || (st.etag && etag && etag !== st.etag) || (cr && +cr[1] !== st.have)) restart = true;
+        }
+        if (restart) {
+          try { ac.abort(); } catch (e) {}
+          clearTimeout(timer);
+          await this.drop(c, url, st); st = { size: 0, have: 0, parts: 0, etag: '' };
+          if (res.status === 416 || res.status === 206 || res.ok) continue;
+          throw new Error('HTTP ' + res.status);
+        }
+        if (res.status === 404 || res.status === 401 || res.status === 403 || res.status === 410) { clearTimeout(timer); try { ac.abort(); } catch (e) {} return null; }
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        if (!st.have) {
+          const len = +(res.headers.get('content-length') || 0);
+          st.etag = etag;
+          st.size = len > 0 && !res.headers.get('content-encoding') ? len : 0;
+        }
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          arm(); gained = true;
+          buf.push(value); bufLen += value.length;
+          const now = Date.now();
+          if (now - lastTell > 200) { lastTell = now; this.tell(url, st.have + bufLen, st.size, resumedFrom ? 'continued from ' + Math.round(resumedFrom / 1048576) + ' MB' : ''); }
+          if (bufLen >= this.PART) { await flush(); arm(); }
+        }
+        clearTimeout(timer);
+        if (st.size && st.have + bufLen < st.size) throw new Error('the connection closed early');
+        await flush();
+        const done = { size: st.have, have: st.have, parts: st.parts, etag: st.etag, complete: true };
+        await store(() => this.saveMeta(c, url, done));
+        this.tell(url, st.have, st.have, '');
+        return done;
+      } catch (err) {
+        clearTimeout(timer);
+        if (err && err.storeFailed) throw err;
+        // keep what arrived before the connection broke, then carry on from there
+        // (only when the server told us the plain size: byte offsets of a
+        // compressed or unsized transfer cannot be resumed safely)
+        if (st.size) { try { await flush(); } catch (e2) { if (e2 && e2.storeFailed) throw e2; } }
+        else { await this.drop(c, url, st); st = { size: 0, have: 0, parts: 0, etag: '' }; }
+        fails = gained ? 1 : fails + 1;
+        // A server that keeps answering with an error is left to the library to report;
+        // a broken connection is retried for as long as the job runs (Stop ends it).
+        if (/^HTTP \d/.test((err && err.message) || '') && fails > 4) return null;
+        const wait = Math.min(30000, this.retryMs * Math.pow(2, Math.min(fails, 5)));
+        this.tell(url, st.have, st.size, 'connection interrupted — retrying in ' + Math.max(1, Math.round(wait / 1000)) + ' s (the downloaded part is kept)');
+        await new Promise(r => setTimeout(r, wait));
+      }
+    }
+  },
+};
 function friendlyLoadError(err, model) {
   const m = (err && err.message) || String(err);
   if (/404|Unauthorized|401|could not locate|Could not locate/i.test(m)) {
@@ -905,7 +1060,7 @@ self.onmessage = async function (e) {
     self.postMessage({ type: 'error', id: msg && msg.id, message: (err && err.message) || String(err) });
   }
 };
-self.__internals = { clusterItems, finalizeSpeakers, D, isHallucinated, isBoilerplate, collapseRepeats, whisperDtypes, splitPieces, pieceCutter, mp3: null };
+self.__internals = { modelStore, clusterItems, finalizeSpeakers, D, isHallucinated, isBoilerplate, collapseRepeats, whisperDtypes, splitPieces, pieceCutter, mp3: null };
 self.postMessage({ type: 'boot' });
 </script>
 <script>
@@ -1032,6 +1187,7 @@ const DEFAULT_SETTINGS = {
   exportTs: false, liveCaptions: true, recSource: 'mic',
   useGpu: true,                            // WebGPU when available; off = always CPU
   multiThread: true,                       // use several CPU cores when the page is cross-origin isolated
+  gpuSkip: {},                             // per model: GPU weight precisions found to return garbage here (99 = use the CPU)
 };
 const state = {
   transcripts: [],           // full records, newest first
@@ -1132,7 +1288,6 @@ class Engine {
     this.onDownload = null;
     this.cpuOnly = false;      // set after the GPU path misbehaved this session
     this.cpuReason = '';       // why, for the settings screen
-    this.gpuSkip = 0;          // GPU precision options that returned garbage on this machine
     this.gpuMore = false;      // another GPU precision is left to try
     this.threads = 0;          // WASM threads in use (CPU device)
     this.modelId = null;
@@ -1171,7 +1326,14 @@ class Engine {
   }
   _dispatch(msg) {
     if (!msg) return;
-    if (msg.type === 'download') { if (this.onDownload) this.onDownload(msg); return; }
+    if (msg.type === 'download') {
+      if (msg.warn === 'storage') {
+        if (!Engine.storageWarned) { Engine.storageWarned = true; toast('⚠️', 'This browser could not save the AI model (its storage is full or blocked, e.g. a private window), so the model will be downloaded again next time. Free some disk space or use a normal window.'); }
+        return;
+      }
+      if (this.onDownload) this.onDownload(msg);
+      return;
+    }
     const op = msg.id != null ? this.pending.get(msg.id) : null;
     if (!op) return;
     if (msg.type === 'progress') {          // interim news about a request that is still running
@@ -1196,22 +1358,30 @@ class Engine {
     });
   }
   get busy() { return this.pending.size > 0; }
-  _key(modelId) { return 'whisper|' + modelId + '|' + (state.settings.modelHost || '').trim() + '|' + this.gpuSkip + '|' + cpuThreads('whisper'); }
+  // GPU weight precisions that returned garbage for this model on this machine are
+  // remembered between visits, so they are not downloaded and tried again each time.
+  _skip(modelId) { const g = state.settings.gpuSkip; return (g && g[modelId]) || 0; }
+  _setSkip(modelId, n) {
+    if (!state.settings.gpuSkip || typeof state.settings.gpuSkip !== 'object') state.settings.gpuSkip = {};
+    state.settings.gpuSkip[modelId] = n;
+    dbPut('settings', { key: 'app', value: state.settings }).catch(() => {});
+  }
+  _key(modelId) { return 'whisper|' + modelId + '|' + (state.settings.modelHost || '').trim() + '|' + this._skip(modelId) + '|' + cpuThreads('whisper'); }
   isLoaded(modelId) {
-    const cpu = this.cpuOnly || state.settings.useGpu === false;
+    const cpu = this.cpuOnly || state.settings.useGpu === false || this._skip(modelId) >= 99;
     return this.loadedKey === this._key(modelId) && !!this.device && (!cpu || this.device === 'wasm');
   }
   async ensureLoaded(modelId, onDownload) {
     this.onDownload = onDownload || null;
     const host = (state.settings.modelHost || '').trim();
-    let cpu = this.cpuOnly || state.settings.useGpu === false;
+    let cpu = this.cpuOnly || state.settings.useGpu === false || this._skip(modelId) >= 99;
     const threads = cpuThreads('whisper');
     const key = this._key(modelId);
     if (this.isLoaded(modelId)) { this.onDownload = null; return this.device; }
     // The device and the thread count are fixed when a worker starts its
     // runtime, so changing either means a fresh worker.
     if (this.worker && this.device && ((!cpu && this.device === 'wasm') || (this.device === 'wasm' && this.threads !== threads))) this.reset();
-    const load = () => this._request({ type: 'load', model: modelId, cdnUrls: CDN_SOURCES, host, forceDevice: cpu ? 'wasm' : null, threads, skipDtypes: this.gpuSkip });
+    const load = () => this._request({ type: 'load', model: modelId, cdnUrls: CDN_SOURCES, host, forceDevice: cpu ? 'wasm' : null, threads, skipDtypes: this._skip(modelId) });
     let res = await load();
     if (!cpu && res.device === 'wasm' && res.gpuTried) {
       // The GPU refused the model inside the worker, which leaves its runtime
@@ -1239,11 +1409,12 @@ class Engine {
     const modelId = this.modelId;
     if (garbage && this.device === 'webgpu' && this.gpuMore) {
       console.warn('WebGPU returned unusable text; trying another weight precision on the GPU.', reason);
-      this.gpuSkip = (this.gpuDtype || 0) + 1;
+      this._setSkip(modelId, (this.gpuDtype || 0) + 1);
       toast('⚠️', 'Your graphics card returned unusable text with these model weights — trying a different precision (one extra download).');
       try { await this.ensureLoaded(modelId, this.onRecoverDownload || null); state.gpu = this.device; return; }
       catch (err) { if (/^cancelled$/i.test((err && err.message) || '')) throw err; console.warn(err); }
     }
+    if (garbage && modelId) this._setSkip(modelId, 99);      // every GPU precision failed for this model: remember to use the CPU
     await this.fallbackToCpu(reason);
   }
   async fallbackToCpu(reason) {
@@ -1844,9 +2015,9 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
     if (d.file) job.dl[d.file] = { loaded: d.loaded, total: d.total };
     let loaded = 0, total = 0;
     for (const k in job.dl) { loaded += job.dl[k].loaded || 0; total += job.dl[k].total || 0; }
-    job.phase = 'Downloading ' + label + ' (one time, cached)…';
+    job.phase = 'Downloading ' + label + ' (one time — it is saved as it arrives)…';
     job.pct = total ? Math.min(100, Math.round(loaded / total * 100)) : null;
-    job.live = total ? fmtBytes(loaded) + ' of ' + fmtBytes(total) : '';
+    job.live = (total ? fmtBytes(loaded) + ' of ' + fmtBytes(total) : '') + (d.note ? (total ? ' · ' : '') + d.note : '');
     updateProcUI();
   };
   const assertLive = () => { if (job.cancelled) throw new Error('cancelled'); };
@@ -3137,12 +3308,32 @@ function promptDialog(title, label, value, okLabel) {
 function speedStatus() {
   const cpu = (n) => 'the CPU' + (n > 1 ? ' with ' + n + ' threads' : ' (single core)');
   if (state.settings.useGpu === false) return 'Speed: GPU acceleration is turned off (Advanced), so transcription uses ' + cpu(cpuThreads('whisper')) + '.' + (state.gpuAvailable ? ' Turn it on for a large speed-up.' : '');
+  if (state.gpuAvailable && engine._skip(activeModelId(state.settings.quality)) >= 99) return 'Speed: the graphics card returned unusable text with this model before, so it runs on ' + cpu(cpuThreads('whisper')) + '. “Reset GPU choices” (Advanced) tries the GPU again.';
   if (engine.cpuOnly) return 'Speed: ' + (engine.cpuReason || 'the graphics card failed this session, so the CPU is being used.') + ' Reload the page to try the GPU again.';
   if (state.gpuAvailable) return 'Speed: your graphics card (WebGPU) is used for transcription.';
   return 'Speed: this browser offers no WebGPU, so transcription uses ' + cpu(cpuThreads('whisper')) + '. Chrome or Edge with hardware acceleration enabled is usually many times faster on a computer with a graphics card.';
 }
+// What is saved in the model store (see the engine source).
+async function savedModels() {
+  const out = { bytes: 0, complete: 0, partial: 0 };
+  if (!self.caches) return out;
+  try {
+    const c = await caches.open('voicescript-models-v1');
+    for (const req of await c.keys()) {
+      if (!/[?&]vs-meta$/.test(req.url)) continue;
+      const m = await (await c.match(req)).json();
+      out.bytes += m.have || 0;
+      if (m.complete) out.complete++; else out.partial++;
+    }
+  } catch (e) {}
+  return out;
+}
 async function openSettings() {
   const s = state.settings;
+  const sm = await savedModels();
+  const smText = sm.bytes
+    ? fmtBytes(sm.bytes) + ' of AI model files are saved on this device' + (sm.partial ? ' (' + sm.partial + ' partly downloaded — ' + (sm.partial === 1 ? 'it continues' : 'they continue') + ' where the download stopped)' : '') + '. They are never downloaded again unless you delete them.'
+    : 'No AI model is saved on this device yet. Models are saved while they download, so an interrupted download continues where it stopped.';
   let usage = '';
   try {
     const est = await navigator.storage.estimate();
@@ -3177,6 +3368,11 @@ async function openSettings() {
           '<button class="btn btn-sm" id="preload-btn" onclick="App.preloadModels()">⬇ Download models now</button>' +
           '<button class="btn btn-sm" onclick="App.exportAll()">🗜 Export all transcripts (.zip)</button>' +
           '<span class="hint" style="margin:0;" id="preload-status">Pre-download the selected models so transcription works offline later.</span></div>' +
+        '<div class="row field" style="margin-top:12px;"><div class="hint" id="saved-models">' + escapeHtml(smText) + '</div>' +
+          '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;">' +
+          (sm.bytes ? '<button class="btn btn-sm" onclick="App.deleteModels()">🗑 Delete saved models</button>' : '') +
+          (Object.keys(s.gpuSkip || {}).length ? '<button class="btn btn-sm" onclick="App.resetGpu()">↺ Reset GPU choices</button>' : '') +
+          '</div></div>' +
       '</details>' +
       '<div class="row"><div class="danger-zone"><p><b style="color:var(--text);">Delete all data</b><br>Removes every transcript and stored audio file from this browser. ' + usage + '</p>' +
         '<button class="btn btn-danger btn-sm" onclick="App.wipeAll()">Delete all</button></div></div>' +
@@ -3381,12 +3577,31 @@ const App = {
     const t = getT(id);
     if (t && t.ai) download(new Blob([t.ai.text], { type: 'text/markdown;charset=utf-8' }), safeName(t.title) + ' — ' + safeName(t.ai.label) + '.md');
   },
+  async deleteModels() {
+    if (state.job || rec.active) { toast('⏳', 'Wait for the current job to finish.'); return; }
+    const ok = await confirmDialog('Delete saved AI models?', 'The model files are removed from this browser and will be downloaded again the next time they are needed. Transcripts and recordings are not affected.', 'Delete models');
+    if (!ok) return;
+    engine.reset(); speakerEngine.reset();
+    try { await caches.delete('voicescript-models-v1'); await caches.delete('transformers-cache'); } catch (e) {}
+    toast('🗑️', 'Saved AI models deleted.');
+    updateStorageInfo();
+  },
+  resetGpu() {
+    if (state.job) { toast('⏳', 'Wait for the current transcription to finish.'); return; }
+    state.settings.gpuSkip = {};
+    dbPut('settings', { key: 'app', value: state.settings }).catch(() => {});
+    engine.cpuOnly = false; engine.cpuReason = '';
+    engine.reset();
+    state.gpu = state.gpuAvailable && state.settings.useGpu !== false ? 'webgpu' : 'wasm';
+    closeModal();
+    toast('↺', 'GPU choices reset — the next transcription starts with the best precision again.');
+  },
   async preloadModels() {
     const btn = $('#preload-btn'), st = $('#preload-status');
     if (state.job) { toast('⏳', 'Wait for the current transcription to finish.'); return; }
     btn.disabled = true;
     const say = (m) => { if (st) st.textContent = m; };
-    const prog = (label) => (d) => say('Downloading ' + label + (d.total ? ' — ' + fmtBytes(d.loaded) + ' of ' + fmtBytes(d.total) : '') + '…');
+    const prog = (label) => (d) => say('Downloading ' + label + (d.total ? ' — ' + fmtBytes(d.loaded) + ' of ' + fmtBytes(d.total) : '') + (d.note ? ' · ' + d.note : '') + '…');
     try {
       say('Loading AI model…');
       const dev = await engine.ensureLoaded(activeModelId(state.settings.quality), prog('AI model'));

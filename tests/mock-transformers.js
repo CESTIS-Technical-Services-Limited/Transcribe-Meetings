@@ -10,6 +10,8 @@
      ?bad=fp32,q4     decoder precisions that return "!!!!" on WebGPU
      ?throwAfter=3    on WebGPU, the 3rd call of a pipeline throws
      ?noload=webgpu   loading on that device fails
+     ?file=<url>      a "model file" to load through env.customCache, as the real
+                      library does for every file of a model
      ?dangle=6        like Whisper with a sentence that does not finish in the
                       pass: nothing from the last 6 s of a full-length piece is
                       written, and the pass ends with two timestamps in a row   */
@@ -21,7 +23,7 @@ const NOLOAD = P.get('noload') || '';
 const DANGLE = +(P.get('dangle') || 0);
 const SR = 16000, TS0 = 50364;
 const G = globalThis;
-G.__mock = G.__mock || { loads: [], calls: [], threads: [], n: 0 };
+G.__mock = G.__mock || { loads: [], calls: [], threads: [], files: [], n: 0 };
 
 export const env = { backends: { onnx: { wasm: { numThreads: 0, wasmPaths: 'https://cdn.jsdelivr.net/npm/x/' } } }, remoteHost: '', remotePathTemplate: '' };
 export class Tensor { constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; } }
@@ -42,8 +44,17 @@ export async function pipeline(task, model, opts) {
   const dec = typeof dtype === 'string' ? dtype : dtype.decoder_model_merged;
   G.__mock.loads.push(dev + ':' + (typeof dtype === 'string' ? dtype : dtype.encoder_model + '/' + dec));
   G.__mock.threads.push(env.backends.onnx.wasm.numThreads);
-  if (opts.progress_callback) opts.progress_callback({ status: 'progress', file: 'onnx/model.onnx', loaded: 50, total: 100 });
   if (NOLOAD === dev) throw new Error('mock: no ' + dev + ' build of this model');
+  if (P.get('file')) {
+    // like the library's getModelFile(): ask the cache, read what it returns, report progress
+    const url = P.get('file'), hit = env.useCustomCache && env.customCache ? await env.customCache.match(url) : undefined;
+    const res = hit || await fetch(url);
+    const bytes = (await res.arrayBuffer()).byteLength;
+    G.__mock.files.push({ url, cached: !!hit, bytes });
+    if (opts.progress_callback) opts.progress_callback({ status: 'progress', file: url.split('?')[0].split('/resolve/main/')[1], loaded: bytes, total: bytes });
+  } else if (opts.progress_callback) {
+    opts.progress_callback({ status: 'progress', file: 'onnx/model.onnx', loaded: 50, total: 100 });
+  }
   let calls = 0;
   const pipe = async (audio, o) => {
     calls++;
