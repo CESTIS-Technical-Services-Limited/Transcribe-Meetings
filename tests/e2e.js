@@ -979,6 +979,47 @@ suites.downloads = async (browser) => {
   await page.click('#cf-yes');
   await until(() => page.evaluate(async () => !(await caches.keys()).includes('voicescript-models-v1')), 5000);
   check('saved models can be deleted', await page.evaluate(async () => !(await caches.keys()).includes('voicescript-models-v1')));
+
+  // 9. a saved copy is checked against the SHA-256 Hugging Face publishes: a damaged
+  //    one (the cause of a model that fails to start on every run) is downloaded again
+  const HFU = 'https://huggingface.co/acme/sums/resolve/main/onnx/w.onnx', API = 'https://huggingface.co/api/models/acme/sums/revision/main?blobs=true';
+  const SZ = 3 * MB, hf = { file: 0, api: 0, bad: 0, apiDown: false };
+  const pattern = () => { const b = Buffer.alloc(SZ); for (let i = 0; i < SZ; i++) b[i] = (i * 31 + 49 * 7 + (i >> 8)) & 255; return b; };
+  const good = pattern(), sha = require('crypto').createHash('sha256').update(good).digest('hex');
+  await page.route(API, (route) => { hf.api++; return hf.apiDown ? route.abort('internetdisconnected') : route.fulfill({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: JSON.stringify({ siblings: [{ rfilename: 'onnx/w.onnx', lfs: { sha256: sha, size: SZ } }, { rfilename: 'config.json' }] }) }); });
+  await page.route(HFU, (route) => { hf.file++; const b = hf.bad > 0 ? (hf.bad--, Buffer.alloc(SZ, 7)) : good; return route.fulfill({ status: 200, headers: { 'Content-Length': String(SZ), 'Access-Control-Allow-Origin': '*', 'ETag': '"xet-hash-not-a-sha"' }, body: b }); });
+  const damage = (u) => page.evaluate(async (u) => {
+    const c = await caches.open('voicescript-models-v1');
+    await c.put(u + '?vs-part=0', new Response(new Uint8Array(3 * 1048576).fill(9)));     // same size, wrong bytes
+    const m = await (await c.match(u + '?vs-meta')).json(); m.ok = false;
+    await c.put(u + '?vs-meta', new Response(JSON.stringify(m)));
+  }, u);
+  r = await page.evaluate((u) => __get(u), HFU);
+  let meta = await page.evaluate(async (u) => (await (await caches.open('voicescript-models-v1')).match(u + '?vs-meta')).json(), HFU);
+  check('a downloaded model file is checked against the published SHA-256', r.hit && r.bad === -1 && meta.ok === true && meta.sha === sha && hf.file === 1, JSON.stringify({ r, meta, hf }));
+  r = await page.evaluate((u) => __get(u), HFU);
+  check('…a checked copy is not checked or fetched again', r.hit && r.bad === -1 && hf.file === 1 && hf.api === 1, JSON.stringify(hf));
+  await damage(HFU);
+  page.evaluate(() => { window.__msgs = []; });
+  r = await page.evaluate((u) => __get(u), HFU);
+  const warned = await page.evaluate(() => (window.__msgs || []).some(m => m.warn === 'damaged'));
+  check('a damaged saved copy is detected and downloaded again', r.hit && r.bad === -1 && hf.file === 2 && warned, JSON.stringify({ r, hf, warned }));
+  await page.evaluate(async (u) => { const S = __store(), c = await caches.open('voicescript-models-v1'); await S.drop(c, u, await S.meta(c, u)); }, HFU);
+  hf.bad = 2;
+  const twice = await page.evaluate(async (u) => { try { await __store().match(u); return 'no error'; } catch (e) { return e.message; } }, HFU);
+  check('a file that arrives damaged twice is reported, not stored', /arrived damaged twice/.test(twice) && hf.file === 4 &&
+    (await page.evaluate(async (u) => !(await (await caches.open('voicescript-models-v1')).match(u + '?vs-meta')), HFU)), twice + ' ' + JSON.stringify(hf));
+  // offline: nothing to check against → the saved copy is used, and the lookup is not retried on every file
+  r = await page.evaluate((u) => __get(u), HFU);
+  await damage(HFU);
+  hf.apiDown = true; const apiBefore = hf.api;
+  await page.evaluate(() => { const S = __store(); S.shas.clear(); S.shaFail.clear(); });
+  const tOff = Date.now();
+  r = await page.evaluate((u) => __get(u), HFU);
+  await page.evaluate((u) => __get(u), HFU);
+  check('offline, a saved copy is used without waiting for the checksum lookup', r.hit && hf.api - apiBefore === 1 && Date.now() - tOff < 5000, JSON.stringify({ hf, ms: Date.now() - tOff }));
+  await page.unroute(API); await page.unroute(HFU);
+
   check('no page errors', errors.length === 0, errors.join(' | '));
   await ctx.close();
 };

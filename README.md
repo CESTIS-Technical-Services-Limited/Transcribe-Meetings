@@ -88,6 +88,13 @@ your computer.
   save never stops a job: it carries on from memory and tells you to export.
   Settings shows how much is used, how much the browser allows, and what the
   models take.
+- **Damaged downloads repair themselves** — every large model file is checked
+  once against the SHA-256 that Hugging Face publishes for it. A saved copy that
+  a browser cut short, partly cleared or wrote damaged is downloaded again on its
+  own. Before, such a copy made the model fail to start on every run. While a
+  model loads, the panel says which step it is on: downloading, checking, reading
+  the saved copy, or starting the model. If it stops moving for minutes, the
+  panel offers to download the model again or to switch to a smaller one.
 - **Works offline** — after one run (or Settings → Advanced → *Download models
   now*) the page, the AI engine and the models are all stored by the browser, so
   the app starts and transcribes with no network at all.
@@ -101,14 +108,63 @@ The whole app is a single `index.html` plus a small optional service worker,
 enables multi-core CPU transcription and offline use (see *Speed* below). Without
 it the app still works, single-threaded.
 
-### Option 1: GitHub Pages (recommended)
+### Option 1: Desktop launcher — download once, use offline (Windows, macOS, Linux)
+
+Download the repository as a ZIP (**Code → Download ZIP** on GitHub), unzip it
+anywhere, and start it:
+
+| System  | Start with | First time |
+|---------|------------|------------|
+| Windows | double-click **`start-windows.bat`** | If SmartScreen warns you, choose *More info → Run anyway* |
+| macOS   | double-click **`start-macos.command`** | Right-click → *Open* (it was downloaded from the internet) |
+| Linux   | run **`./start-linux.sh`** in a terminal | or `bash start-linux.sh` |
+
+A terminal window opens. **The first launch downloads what the app needs**, with
+progress shown in that window, all into the unzipped folder. Nothing is installed
+on the system and no administrator rights are needed.
+
+1. **Node.js**: a private copy (about 30–50 MB) in `launcher/runtime`, checked
+   against the checksums nodejs.org publishes. If Node.js 18 or newer is
+   already installed, that one is used instead.
+2. **The AI engine** (transformers.js + ONNX Runtime WebAssembly), checked against
+   the integrity hash published on npm.
+3. **The models you pick** for offline use (Fast, Balanced, Maximum or all
+   three, plus the speaker models). Each large file is checked against its
+   SHA-256 on Hugging Face. An interrupted download continues where it stopped
+   next time.
+
+The app then opens in your browser at **http://127.0.0.1:8765** and runs with
+**no internet connection** from then on. Keep the terminal window open while
+you use it. Closing it, or pressing Ctrl+C, stops the app.
+
+Compared with the website or opening `index.html` as a file:
+
+- **Faster on the CPU**: the launcher sends the headers that let the browser use
+  several CPU cores (the panel shows *CPU × N threads*).
+- **Models are plain files on disk** in `launcher/data/models`. They don't count
+  against the browser's storage allowance, and the browser cannot clear them. A
+  model you didn't pick at setup is downloaded once, the first time it is used
+  online, and saved there too (so is the GPU version of a model, if your browser
+  uses the graphics card).
+- To copy a ready-to-use set-up to a computer without internet, copy the whole
+  folder after the first launch. The Node.js in `launcher/runtime` only runs on
+  the same kind of system it was downloaded for.
+
+Options (add them after the script name, e.g. `start-windows.bat --setup`):
+`--setup` runs the first-launch setup again (to save more models),
+`--models=base,small,turbo,speakers` picks models without asking,
+`--port=8766` uses another port and `--no-browser` doesn't open a browser.
+Transcripts are kept by the browser for each address, so keep using the same
+port. Behind a proxy, set `HTTPS_PROXY` before starting.
+
+### Option 2: GitHub Pages
 
 1. In this repository go to **Settings → Pages**.
 2. Under *Build and deployment*, choose **Deploy from a branch**, select the
    `main` branch and the `/ (root)` folder, then save.
 3. Open `https://<your-username>.github.io/Transcribe-Meetings/`.
 
-### Option 2: Any static host / local server
+### Option 3: Any static host / local server
 
 ```bash
 # from the repository folder
@@ -118,7 +174,7 @@ python3 -m http.server 8080
 
 Netlify, Vercel, Cloudflare Pages, S3 — anything that serves static files works.
 
-### Option 3: Open the file directly
+### Option 4: Open the file directly
 
 Double-clicking `index.html` works in Chrome/Edge for most features. Serving it
 over HTTP(S) is more reliable (microphone, tab capture and workers behave best
