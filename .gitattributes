@@ -1,0 +1,7 @@
+# Windows batch files must keep CRLF line endings (cmd.exe misreads LF-only files),
+# shell scripts must keep LF, wherever the repository is checked out or zipped.
+*.bat -text
+*.ps1 text eol=crlf
+*.sh text eol=lf
+*.command text eol=lf
+*.mjs text eol=lf

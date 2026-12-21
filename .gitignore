@@ -1,0 +1,5 @@
+launcher/runtime/
+launcher/data/
+tests/media/
+node_modules/
+__media

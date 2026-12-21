@@ -320,6 +320,7 @@ details.adv summary { cursor: pointer; font-size: 11px; color: var(--muted); tex
 'use strict';
 const SR = 16000;
 let mod = null, pipe = null, loadedKey = '', device = null, activeHost = '';
+let localHost = false;      // models come from the launcher on this computer
 let wasmThreads = 1, runtimeStarted = false, dtypeIdx = 0, dtypeMore = false, gpuTried = false;
 
 async function loadTransformers(urls) {
@@ -331,6 +332,8 @@ async function loadTransformers(urls) {
       const wasmCfg = m.env && m.env.backends && m.env.backends.onnx && m.env.backends.onnx.wasm;
       if (wasmCfg && typeof wasmCfg.wasmPaths === 'string' && url.indexOf('unpkg.com') !== -1) {
         wasmCfg.wasmPaths = wasmCfg.wasmPaths.replace('https://cdn.jsdelivr.net/npm/', 'https://unpkg.com/');
+      } else if (wasmCfg && /\/dist\/[^/]+\.m?js$/.test(url) && url.indexOf('cdn.jsdelivr.net') === -1) {
+        wasmCfg.wasmPaths = url.replace(/[^/]+$/, '');      // a copy on this computer (launcher): its runtime files sit next to it
       }
       // Model files go through our own store (below) instead of the library's cache.
       if (m.env && modelStore.usable()) { m.env.useBrowserCache = false; m.env.useCustomCache = true; m.env.customCache = modelStore; }
@@ -344,6 +347,11 @@ function applyHost(m, host) {
   if (host && !/\/$/.test(host)) host += '/';
   if (host === activeHost) return;
   activeHost = host;
+  // A model host on this computer (the launcher) keeps the files on disk
+  // itself: a second copy in browser storage would only use up space.
+  const local = localHost = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\//i.test(host);
+  if (m.env && local) { m.env.useCustomCache = false; m.env.useBrowserCache = false; }
+  else if (m.env && modelStore.usable()) { m.env.useBrowserCache = false; m.env.useCustomCache = true; m.env.customCache = modelStore; }
   m.env.remoteHost = host || 'https://huggingface.co/';
   m.env.remotePathTemplate = '{model}/resolve/{revision}/';
 }
@@ -356,12 +364,82 @@ function applyThreads(m, n) {
   if (w) w.numThreads = wasmThreads;
 }
 function progressRelay(tag) {
+  const onnx = new Map();          // weight file -> fully read
   return function (p) {
+    if (!p || p.status !== 'progress') return;
+    const file = p.file || '';
     // Files that come out of the model store are being read from this
     // device, not downloaded — the store reports real downloads itself.
-    if (p && p.status === 'progress' && !modelStore.served.has(p.file || ''))
-      self.postMessage({ type: 'download', tag: tag, file: p.file || '', loaded: p.loaded || 0, total: p.total || 0 });
+    // Reading a large saved model still takes a while, so it is reported
+    // as such, and once every weight file is in, the (silent) start-up of
+    // the model is announced, so a long step never looks like a hang.
+    const stage = modelStore.served.has(file) ? 'read' : localHost ? 'local' : '';
+    self.postMessage({ type: 'download', tag: tag, file: file, loaded: p.loaded || 0, total: p.total || 0, stage: stage });
+    if (/\.onnx(_data)?$/.test(file)) {
+      onnx.set(file, !!p.total && p.loaded >= p.total);
+      let all = true; for (const v of onnx.values()) all = all && v;
+      if (all) self.postMessage({ type: 'download', tag: tag, file: '', loaded: 0, total: 0, stage: 'prepare' });
+    }
   };
+}
+
+// SHA-256 in plain JS, fed piece by piece, so a saved model of any size
+// can be checked against the checksum the model host publishes for it
+// (Web Crypto only hashes a whole buffer at once).
+const SHA_K = (() => {
+  const k = new Uint32Array(64), primes = [];
+  for (let n = 2; primes.length < 64; n++) if (primes.every(p => n % p)) primes.push(n);
+  primes.forEach((p, i) => { const c = Math.cbrt(p); k[i] = (c - Math.floor(c)) * 4294967296; });
+  return k;
+})();
+function Sha256() {
+  this.h = new Int32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  this.w = new Int32Array(64); this.buf = new Uint8Array(64); this.n = 0; this.len = 0;
+}
+Sha256.prototype.blocks = function (d, o, end) {
+  const w = this.w, h = this.h, K = SHA_K;
+  let a, b, c, e, f, g, hh, dd, i, t1, t2, x, y;
+  for (; o + 64 <= end; o += 64) {
+    for (i = 0; i < 16; i++) w[i] = (d[o + i * 4] << 24) | (d[o + i * 4 + 1] << 16) | (d[o + i * 4 + 2] << 8) | d[o + i * 4 + 3];
+    for (i = 16; i < 64; i++) {
+      x = w[i - 15]; y = w[i - 2];
+      w[i] = (((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3)) + w[i - 7] +
+             (((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10)) + w[i - 16] | 0;
+    }
+    a = h[0]; b = h[1]; c = h[2]; dd = h[3]; e = h[4]; f = h[5]; g = h[6]; hh = h[7];
+    for (i = 0; i < 64; i++) {
+      t1 = hh + (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) + ((e & f) ^ (~e & g)) + K[i] + w[i] | 0;
+      t2 = (((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) + ((a & b) ^ (a & c) ^ (b & c)) | 0;
+      hh = g; g = f; f = e; e = dd + t1 | 0; dd = c; c = b; b = a; a = t1 + t2 | 0;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += dd; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+  }
+  return o;
+};
+Sha256.prototype.update = function (d) {
+  let o = 0; this.len += d.length;
+  if (this.n) {
+    const take = Math.min(64 - this.n, d.length);
+    this.buf.set(d.subarray(0, take), this.n); this.n += take; o = take;
+    if (this.n < 64) return this;
+    this.blocks(this.buf, 0, 64); this.n = 0;
+  }
+  o = this.blocks(d, o, d.length);
+  if (o < d.length) { this.buf.set(d.subarray(o), 0); this.n = d.length - o; }
+  return this;
+};
+Sha256.prototype.hex = function () {
+  const bits = this.len * 8, pad = new Uint8Array((this.n < 56 ? 64 : 128) - this.n);
+  pad[0] = 0x80;
+  const hi = Math.floor(bits / 4294967296), lo = bits >>> 0;
+  for (let i = 0; i < 4; i++) { pad[pad.length - 8 + i] = (hi >>> (24 - 8 * i)) & 255; pad[pad.length - 4 + i] = (lo >>> (24 - 8 * i)) & 255; }
+  this.len -= pad.length; this.update(pad);
+  let s = ''; for (let i = 0; i < 8; i++) s += ('00000000' + (this.h[i] >>> 0).toString(16)).slice(-8);
+  return s;
+};
+function withTimeout(p, ms, what) {
+  let timer;
+  return Promise.race([p, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(what + ' did not answer for ' + Math.round(ms / 1000) + ' s')), ms); })]).finally(() => clearTimeout(timer));
 }
 
 /* ── Model store ─────────────────────────────────────────────────
@@ -381,11 +459,59 @@ const modelStore = {
   served: new Set(),        // file labels answered from the store in this session
   session: new Set(),       // URLs asked for in this session (never evicted)
   loading: null,            // URLs asked for by the model load in progress
+  loadingServed: new Set(), // … and those of them that were answered from saved copies
   noSpace: false,           // the browser refused to store a model in this session
   usable() { return typeof caches !== 'undefined' && typeof fetch === 'function' && typeof Response !== 'undefined'; },
   label(url) { const m = /\/resolve\/[^/]+\/(.+)$/.exec(url.split('?')[0]); return m ? m[1] : url.split('/').pop(); },
   key(url, what) { return url + (url.indexOf('?') === -1 ? '?' : '&') + 'vs-' + what; },
-  tell(url, loaded, total, note) { self.postMessage({ type: 'download', tag: 'store', file: this.label(url), loaded: loaded, total: total || 0, note: note || '' }); },
+  tell(url, loaded, total, note, stage) { self.postMessage({ type: 'download', tag: 'store', file: this.label(url), loaded: loaded, total: total || 0, note: note || '', stage: stage || '' }); },
+  readMs: 60000,            // a saved piece that cannot be read in this time counts as lost
+  // The checksum the model host published for a file. Hugging Face lists
+  // the SHA-256 of every large (LFS) file in its model API; the download
+  // itself carries a different hash. Other hosts, and small files: none.
+  shas: new Map(),          // 'repo@revision' -> Promise of Map(path -> sha256), or null
+  shaFail: new Map(),       // 'repo@revision' -> time until which the lookup is not tried again
+  async sha(url, m) {
+    if (m && m.sha) return m.sha;
+    const mm = /^https:\/\/huggingface\.co\/(.+?)\/resolve\/([^/]+)\/(.+)$/.exec(url.split('?')[0]);
+    if (!mm) return '';
+    const k = mm[1] + '@' + mm[2];
+    if (this.shaFail.get(k) > Date.now()) return '';       // offline a moment ago: do not wait again
+    if (!this.shas.has(k)) this.shas.set(k, (async () => {
+      const r = await withTimeout(fetch('https://huggingface.co/api/models/' + mm[1] + '/revision/' + mm[2] + '?blobs=true'), 10000, 'The model host');
+      if (!r.ok) return null;
+      const j = await r.json(), map = new Map();
+      for (const f of j.siblings || []) if (f.lfs && /^[0-9a-f]{64}$/.test(f.lfs.sha256 || '')) map.set(f.rfilename, f.lfs.sha256);
+      return map;
+    })().catch(() => null));
+    const map = await this.shas.get(k);
+    if (!map) { this.shas.delete(k); this.shaFail.set(k, Date.now() + 5 * 60000); return ''; }    // offline: checked another time
+    return map.get(decodeURIComponent(mm[3])) || '';
+  },
+  // Is the saved copy intact? A file is checked once, after it was saved
+  // (or, for files saved by older versions, the first time it is used):
+  // a piece that a browser cleared, cut short or damaged otherwise makes
+  // the model fail to start on every single run.
+  async verify(c, url, m) {
+    if (m.ok) return true;
+    const want = await this.sha(url, m);
+    if (!want) return true;
+    const h = new Sha256();
+    let done = 0, last = 0;
+    try {
+      for (let i = 0; i < m.parts; i++) {
+        const r = await withTimeout(c.match(this.key(url, 'part=' + i)), this.readMs, 'The browser storage');
+        if (!r) return false;
+        const buf = new Uint8Array(await withTimeout(r.arrayBuffer(), this.readMs, 'The browser storage'));
+        h.update(buf); done += buf.length;
+        if (Date.now() - last > 250) { last = Date.now(); this.tell(url, done, m.have, '', 'check'); }
+      }
+    } catch (err) { console.warn('Could not read the saved copy of ' + this.label(url) + '.', err); return false; }
+    if (done !== m.have || h.hex() !== want) { console.warn('The saved copy of ' + this.label(url) + ' is damaged (checksum mismatch).'); return false; }
+    m.ok = true; m.sha = want;
+    await this.saveMeta(c, url, m).catch(() => {});
+    return true;
+  },
   async meta(c, url) { try { const r = await c.match(this.key(url, 'meta')); return r ? await r.json() : null; } catch (e) { return null; } },
   saveMeta(c, url, m) { m.t = Date.now(); return c.put(this.key(url, 'meta'), new Response(JSON.stringify(m), { headers: { 'Content-Type': 'application/json' } })); },
   async drop(c, url, m) {
@@ -469,12 +595,22 @@ const modelStore = {
     const c = await caches.open(this.NAME);
     let m = await this.meta(c, url);
     if (m && m.complete) {
-      const r = await this.assemble(c, url, m);
-      if (r) { this.served.add(this.label(url)); this.saveMeta(c, url, m).catch(() => {}); return r; }     // (the write records "last used")
+      const r = (await this.verify(c, url, m)) ? await this.assemble(c, url, m).catch(() => null) : null;
+      if (r) { this.served.add(this.label(url)); if (this.loading) this.loadingServed.add(url); this.saveMeta(c, url, m).catch(() => {}); return r; }     // (the write records "last used")
+      // missing, cut short or damaged: throw it away and download it again
+      self.postMessage({ type: 'download', tag: 'store', file: this.label(url), loaded: 0, total: 0, warn: 'damaged' });
       await this.drop(c, url, m); m = null;
     }
     // saved whole by an earlier version of the app
-    try { const old = await (await caches.open('transformers-cache')).match(url); if (old) { this.served.add(this.label(url)); return old; } } catch (e) {}
+    try { const old = await (await caches.open('transformers-cache')).match(url); if (old) { this.served.add(this.label(url)); if (this.loading) this.loadingServed.add(url); return old; } } catch (e) {}
+    for (let attempt = 0; ; attempt++) {
+      const got = await this.fetchToStore(c, url, m);
+      if (got === 'retry' && attempt < 1) { m = null; continue; }
+      if (got === 'retry') throw new Error('The model file ' + this.label(url) + ' arrived damaged twice (its checksum does not match). Check the connection, then retry.');
+      return got;
+    }
+  },
+  async fetchToStore(c, url, m) {
     const run = () => this.download(c, url, m);
     const locks = typeof navigator !== 'undefined' && navigator.locks;      // two tabs must not write the same file
     try {
@@ -492,6 +628,7 @@ const modelStore = {
       throw err;
     }
     if (!m) return undefined;                               // not on the server: the library reports it
+    if (!(await this.verify(c, url, m))) { await this.drop(c, url, m); return 'retry'; }
     const r = await this.assemble(c, url, m);
     if (r) this.served.add(this.label(url));
     return r || undefined;
@@ -631,6 +768,30 @@ function whisperDtypes(model, dev) {
   if (/tiny|base/i.test(model)) return [{ encoder_model: 'fp32', decoder_model_merged: 'fp32' }, { encoder_model: 'fp32', decoder_model_merged: 'q8' }, 'q8'];
   return [{ encoder_model: 'fp32', decoder_model_merged: 'q8' }, 'q8'];
 }
+// A model that will not start from its saved copy, with an error that
+// points at the file itself (rather than at memory or the GPU), was most
+// likely saved damaged — by an older version, an interrupted write, or a
+// browser that cleared part of its storage. The saved weight files are
+// deleted so the next attempt downloads them afresh. True if it did so.
+const DAMAGED = /protobuf|pars(e|ing) fail|invalid (model|file|onnx)|corrupt|truncat|unexpected end|NotReadable|could not be read|out of range|external data/i;
+async function healSavedModel(err) {
+  const urls = [...modelStore.loadingServed].filter(u => /\.onnx(_data)?(\?|$)/.test(u));
+  if (!urls.length || !DAMAGED.test((err && err.message) || String(err))) return false;
+  console.warn('The saved model failed to start (' + ((err && err.message) || err) + '); downloading it again.');
+  self.postMessage({ type: 'download', tag: 'store', file: '', loaded: 0, total: 0, warn: 'damaged' });
+  // Files with a published checksum are checked again and only a bad one
+  // is downloaded; files that cannot be checked are downloaded again.
+  try {
+    const c = await caches.open(modelStore.NAME), gone = [];
+    for (const u of urls) {
+      const mt = await modelStore.meta(c, u);
+      if (mt && mt.sha) { mt.ok = false; await modelStore.saveMeta(c, u, mt); } else gone.push(u);
+    }
+    await modelStore.prune(gone, null);
+  } catch (e) { await modelStore.prune(urls, null); }
+  for (const u of urls) modelStore.served.delete(modelStore.label(u));
+  return true;
+}
 async function loadWhisper(msg) {
   const m = await loadTransformers(msg.cdnUrls);
   applyHost(m, msg.host);
@@ -658,13 +819,18 @@ async function loadWhisper(msg) {
     const tryLoad = async (dev) => {
       let lastErr = null;
       const list = whisperDtypes(msg.model, dev);
+      let healed = false;
       for (let i = dev === 'webgpu' ? Math.min(skip, list.length) : 0; i < list.length; i++) {
         try {
-          modelStore.loading = new Set();
+          modelStore.loading = new Set(); modelStore.loadingServed = new Set();
           const p = await m.pipeline('automatic-speech-recognition', msg.model, { device: dev, dtype: list[i], progress_callback: onProg });
           dtypeIdx = i; dtypeMore = dev === 'webgpu' && i + 1 < list.length;
           return p;
-        } catch (err) { lastErr = err; console.warn('Whisper load failed with dtype ' + JSON.stringify(list[i]) + ', trying the next option.', err); }
+        } catch (err) {
+          lastErr = err;
+          if (!healed && await healSavedModel(err)) { healed = true; i--; continue; }
+          console.warn('Whisper load failed with dtype ' + JSON.stringify(list[i]) + ', trying the next option.', err);
+        }
       }
       throw lastErr || new Error('No usable GPU precision left for this model');
     };
@@ -1334,7 +1500,12 @@ const LANGS = [['auto','Auto-detect']].concat([
   ['te','Telugu'],['th','Thai'],['bo','Tibetan'],['tr','Turkish'],['tk','Turkmen'],['uk','Ukrainian'],['ur','Urdu'],
   ['uz','Uzbek'],['vi','Vietnamese'],['cy','Welsh'],['yi','Yiddish'],['yo','Yoruba'],
 ]);
+// Served by the desktop launcher (start-windows.bat / start-macos.command /
+// start-linux.sh): the AI engine and the models come from this computer, so
+// the app works without internet. See launcher/server.mjs.
+const VS_LOCAL = window.VS_LOCAL && typeof window.VS_LOCAL === 'object' ? window.VS_LOCAL : null;
 const CDN_SOURCES = [
+  ...(VS_LOCAL && VS_LOCAL.engine ? [new URL(VS_LOCAL.engine, location.href).href] : []),
   'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.3.3',
   'https://unpkg.com/@huggingface/transformers@3.3.3/dist/transformers.min.js',
 ];
@@ -1376,6 +1547,12 @@ function cpuThreads(role) {
   return Math.max(1, Math.min(8, cores <= 4 ? cores - 1 : Math.ceil(cores / 2)));
 }
 
+// Where model files come from: the host set in Settings → Advanced, else
+// the launcher's model folder, else Hugging Face.
+function modelHost() {
+  const h = (state.settings.modelHost || '').trim();
+  return h || (VS_LOCAL && VS_LOCAL.models ? new URL(VS_LOCAL.models, location.href).href : '');
+}
 class Engine {
   constructor(role) {
     this.role = role;
@@ -1431,6 +1608,10 @@ class Engine {
         if (!Engine.storageWarned) { Engine.storageWarned = true; toast('⚠️', 'The AI model does not fit in this browser\'s storage for the site, even after clearing unused models, so it is loaded straight from the network and will have to be downloaded again next time. Settings shows what is using the space; a private window or a nearly full disk leaves very little.'); }
         return;
       }
+      if (msg.warn === 'damaged') {
+        if (!Engine.damagedWarned) { Engine.damagedWarned = true; toast('⚠️', 'The saved copy of the AI model was damaged, so it is being downloaded again (one time).'); }
+        return;
+      }
       if (this.onDownload) this.onDownload(msg);
       return;
     }
@@ -1466,14 +1647,14 @@ class Engine {
     state.settings.gpuSkip[modelId] = n;
     dbPut('settings', { key: 'app', value: state.settings }).catch(() => {});
   }
-  _key(modelId) { return 'whisper|' + modelId + '|' + (state.settings.modelHost || '').trim() + '|' + this._skip(modelId) + '|' + cpuThreads('whisper'); }
+  _key(modelId) { return 'whisper|' + modelId + '|' + modelHost() + '|' + this._skip(modelId) + '|' + cpuThreads('whisper'); }
   isLoaded(modelId) {
     const cpu = this.cpuOnly || state.settings.useGpu === false || this._skip(modelId) >= 99;
     return this.loadedKey === this._key(modelId) && !!this.device && (!cpu || this.device === 'wasm');
   }
   async ensureLoaded(modelId, onDownload) {
     this.onDownload = onDownload || null;
-    const host = (state.settings.modelHost || '').trim();
+    const host = modelHost();
     let cpu = this.cpuOnly || state.settings.useGpu === false || this._skip(modelId) >= 99;
     const threads = cpuThreads('whisper');
     const key = this._key(modelId);
@@ -1529,7 +1710,7 @@ class Engine {
   }
   async ensureSpeakersLoaded(onDownload) {
     this.onDownload = onDownload || null;
-    const host = (state.settings.modelHost || '').trim();
+    const host = modelHost();
     const threads = cpuThreads('speakers');
     const key = 'speakers|' + host + '|' + threads;
     if (this.loadedKey === key) { this.onDownload = null; return; }
@@ -2007,6 +2188,13 @@ async function freeModelSpace(keepModelId) {
   }
   return n > 0;
 }
+// Deletes the saved files of one model, so it is downloaded afresh.
+async function deleteSavedModel(modelId) {
+  if (!self.caches || !modelId) return;
+  for (const name of MODEL_CACHES) {
+    try { const c = await caches.open(name); for (const q of await c.keys()) if (q.url.indexOf('/' + modelId + '/') !== -1) await c.delete(q); } catch (e) {}
+  }
+}
 // Runs a save; if storage is full, frees models that are not in use (and, when `allModels`, then every model) and tries again.
 async function saveWithRoom(fn, keepModelId, allModels) {
   try { await fn(); return true; }
@@ -2167,10 +2355,22 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
 
   const setPhase = (phase, pct) => { job.phase = phase; job.pct = pct; updateProcUI(); };
   const dlProgress = (label) => (d) => {
+    job.news = Date.now();
+    const stage = d.stage || 'download';
+    if (stage === 'prepare') {
+      job.phase = 'Starting the ' + label + (state.gpu === 'webgpu' ? '' : ' on the CPU') + ' — this takes up to a minute or two for the larger models…';
+      job.pct = null; job.live = ''; job.dl = {}; job.dlStage = stage;
+      updateProcUI();
+      return;
+    }
+    if (job.dlStage !== stage) { job.dl = {}; job.dlStage = stage; }
     if (d.file) job.dl[d.file] = { loaded: d.loaded, total: d.total };
     let loaded = 0, total = 0;
     for (const k in job.dl) { loaded += job.dl[k].loaded || 0; total += job.dl[k].total || 0; }
-    job.phase = 'Downloading ' + label + ' (one time — it is saved as it arrives)…';
+    job.phase = stage === 'read' ? 'Loading the saved ' + label + ' from this device…'
+              : stage === 'local' ? 'Loading the ' + label + ' from the launcher (new files are downloaded once and saved on this computer)…'
+              : stage === 'check' ? 'Checking the saved ' + label + ' is intact (one time)…'
+              : 'Downloading ' + label + ' (one time — it is saved as it arrives)…';
     job.pct = total ? Math.min(100, Math.round(loaded / total * 100)) : null;
     job.live = (total ? fmtBytes(loaded) + ' of ' + fmtBytes(total) : '') + (d.note ? (total ? ' · ' : '') + d.note : '');
     updateProcUI();
@@ -2203,7 +2403,26 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
       updateProcUI();
     };
     engine.onRecoverDownload = dlProgress('AI model');
-    const device = await engine.ensureLoaded(opts.modelId, dlProgress('AI model'));
+    // A model that has given no sign of life for a long time gets the user a
+    // way out: download it again (its saved copy may be bad), or a smaller one.
+    job.news = Date.now();
+    const watch = setInterval(() => {
+      if (state.job !== job || job.cancelled) { clearInterval(watch); return; }
+      const quiet = (Date.now() - job.news) / 1000;
+      if (quiet < (job.dlStage === 'prepare' ? 240 : 120) || (job.tip && job.tip.redl)) return;
+      const next = FASTER[t.quality];
+      job.tip = {
+        text: 'The AI model has not moved on for ' + Math.round(quiet / 60) + ' minutes. Its saved copy may be damaged, or this device may not have enough memory for it.' +
+          (next ? ' Download it again, or switch to the smaller “' + MODELS[next].label.split(' — ')[0] + '” level.' : ' Download it again to fix a damaged copy.'),
+        label: '⟳ Download the model again and continue',
+        redl: true,
+        sw: { quality: t.quality, redownload: opts.modelId },
+      };
+      updateProcUI();
+    }, 5000);
+    let device;
+    try { device = await engine.ensureLoaded(opts.modelId, dlProgress('AI model')); }
+    finally { clearInterval(watch); if (job.tip && job.tip.redl) { job.tip = null; updateProcUI(); } }
     assertLive();
     state.gpu = device;
     if (t.language === 'auto' && !job.resumeFrom) t.detectedLanguage = null;
@@ -2391,6 +2610,7 @@ async function startTranscription(blob, name, sourceName, existingId, resume) {
     if (job.switchTo) {
       // the user chose a faster set-up mid-job: carry on from the last saved piece
       const sw = job.switchTo;
+      if (sw.redownload) await deleteSavedModel(sw.redownload);
       if (sw.quality) state.settings.quality = sw.quality;
       if (sw.useGpu) state.settings.useGpu = true;
       dbPut('settings', { key: 'app', value: state.settings }).catch(() => {});
@@ -3534,7 +3754,7 @@ async function openSettings() {
           '<input class="txt-input" type="text" placeholder="e.g. onnx-community/whisper-small.en or a fine-tuned model" value="' + escapeHtml(s.customModel || '') + '" onchange="App.setOpt(\'customModel\', this.value.trim())">' +
           '<div class="hint">Used when Accuracy is set to “Custom model”. Lets you run English-only, distilled, or domain fine-tuned Whisper variants.</div></div>' +
         '<div class="row field"><label>Model host / mirror (optional)</label>' +
-          '<input class="txt-input" type="text" placeholder="https://huggingface.co/  (default)" value="' + escapeHtml(s.modelHost || '') + '" onchange="App.setOpt(\'modelHost\', this.value.trim())">' +
+          '<input class="txt-input" type="text" placeholder="' + (VS_LOCAL ? 'this computer — the launcher\'s model folder (default)' : 'https://huggingface.co/  (default)') + '" value="' + escapeHtml(s.modelHost || '') + '" onchange="App.setOpt(\'modelHost\', this.value.trim())">' +
           '<div class="hint">For networks that block huggingface.co: point this at a mirror or your own server that serves the same paths.</div></div>' +
         '<div class="row field"><label class="chk"><input type="checkbox" ' + (s.useGpu !== false ? 'checked' : '') + ' onchange="App.setOpt(\'useGpu\', this.checked)"> Use GPU acceleration (WebGPU) when available</label>' +
           '<div class="hint">A graphics card is usually many times faster than the CPU. If it returns unusable text the app tries other weight precisions and then the CPU by itself, so this rarely needs turning off.' + (engine.cpuOnly ? ' ' + escapeHtml(engine.cpuReason || 'The GPU reported an error this session, so the CPU is being used.') : '') + '</div></div>' +
@@ -3777,7 +3997,8 @@ const App = {
     if (state.job) { toast('⏳', 'Wait for the current transcription to finish.'); return; }
     btn.disabled = true;
     const say = (m) => { if (st) st.textContent = m; };
-    const prog = (label) => (d) => say('Downloading ' + label + (d.total ? ' — ' + fmtBytes(d.loaded) + ' of ' + fmtBytes(d.total) : '') + (d.note ? ' · ' + d.note : '') + '…');
+    const prog = (label) => (d) => say(d.stage === 'prepare' ? 'Starting the ' + label + '…' :
+      (d.stage === 'read' || d.stage === 'local' ? 'Loading the saved ' : d.stage === 'check' ? 'Checking the saved ' : 'Downloading ') + label + (d.total ? ' — ' + fmtBytes(d.loaded) + ' of ' + fmtBytes(d.total) : '') + (d.note ? ' · ' + d.note : '') + '…');
     try {
       say('Loading AI model…');
       const dev = await engine.ensureLoaded(activeModelId(state.settings.quality), prog('AI model'));
